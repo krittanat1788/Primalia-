@@ -1,0 +1,262 @@
+export type Rarity = 'common' | 'uncommon' | 'rare' | 'epic';
+export type ItemCategory = 'resource' | 'weapon' | 'tool' | 'armor' | 'food' | 'consumable' | 'structure' | 'cosmetic';
+export type SkillTree = 'gather' | 'combat' | 'craft';
+export type IslandType = 'home' | 'wild';
+export type DayPhase = 'day' | 'dusk' | 'night';
+export type AutoFarmMode = 'off' | 'mobs' | 'resources' | 'both';
+
+export interface TraitDef {
+  id: string;
+  name: string;
+  nameTh: string;
+  description: string;
+  stat: 'atkPct' | 'defPct' | 'durabilityPct' | 'energySavePct' | 'gatherYieldPct' | 'moveSpeedPct' | 'healBonusPct';
+  value: number;
+  color: string;
+}
+
+export interface ItemTrait {
+  traitId: string;
+  tier: number; // 1-3
+}
+
+export interface ItemDef {
+  id: string;
+  name: string;
+  nameTh: string;
+  category: ItemCategory;
+  rarity: Rarity;
+  maxStack: number;
+  maxDurability?: number;
+  baseStats?: {
+    atk?: number;
+    def?: number;
+    gatherPower?: number;
+    healHp?: number;
+    restoreHunger?: number;
+    restoreEnergy?: number;
+  };
+  structureType?: string;
+  skinId?: string;
+  sellPrice: number;
+  tradeable: boolean;
+  icon: string;
+  description: string;
+}
+
+export interface InventoryItem {
+  uid: string;
+  itemId: string;
+  quantity: number;
+  durability?: number;
+  maxDurability?: number;
+  repairCount: number;
+  maxRepair: number;
+  traits: ItemTrait[];
+  isBound: boolean;
+  equippedSlot?: 'weapon' | 'tool' | 'armor' | null;
+}
+
+export interface RecipeIngredient {
+  itemId: string;
+  quantity: number;
+}
+
+export interface RecipeDef {
+  id: string;
+  resultItemId: string;
+  resultQuantity: number;
+  ingredients: RecipeIngredient[];
+  requiredSkillLevel: number;
+  craftExp: number;
+  inheritsTraits: boolean;
+  station?: 'hand' | 'workbench' | 'campfire';
+}
+
+export interface AutoFarmConfig {
+  enabled: boolean;
+  mode: AutoFarmMode;
+  autoEatThreshold: number; // 0-100 hunger %
+  autoHealThreshold: number; // 0-100 hp %
+}
+
+export interface CharacterSkills {
+  gather: { level: number; exp: number };
+  combat: { level: number; exp: number };
+  craft: { level: number; exp: number };
+}
+
+export interface CharacterState {
+  id: string;
+  userId: string;
+  name: string;
+  level: number;
+  exp: number;
+  nextLevelExp: number;
+  shells: number;
+  amber: number;
+  vipExpireAt: number | null; // timestamp ms
+  bagSlots: number;
+  skin: string;
+  hp: number;
+  maxHp: number;
+  energy: number;
+  maxEnergy: number;
+  hunger: number;
+  maxHunger: number;
+  fatigue: number;
+  maxFatigue: number;
+  atk: number;
+  def: number;
+  islandId: string;
+  x: number;
+  y: number;
+  skills: CharacterSkills;
+  autoFarm: AutoFarmConfig;
+}
+
+export interface ResourceNodeState {
+  id: string;
+  type: 'tree' | 'hardwood' | 'rock' | 'iron_ore' | 'berry_bush' | 'fiber_plant';
+  nameTh: string;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  depleted: boolean;
+}
+
+export interface MobState {
+  id: string;
+  defId: string;
+  nameTh: string;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  level: number;
+  isNightMob?: boolean;
+  dead: boolean;
+  targetPlayerId?: string | null;
+}
+
+export interface StructureState {
+  id: string;
+  type: 'campfire' | 'workbench' | 'chest' | 'tent' | 'torch_post';
+  nameTh: string;
+  x: number;
+  y: number;
+  ownerId: string;
+}
+
+export interface OtherPlayerState {
+  id: string;
+  name: string;
+  level: number;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  skin: string;
+  autoFarming: boolean;
+}
+
+export interface IslandDef {
+  id: string;
+  name: string;
+  nameTh: string;
+  type: IslandType;
+  biome: 'meadow' | 'wildwood' | 'home';
+  minLevel: number;
+  maxLevel: number;
+  width: number;
+  height: number;
+  description: string;
+}
+
+export interface WorldSnapshot {
+  island: IslandDef;
+  dayTime: number; // 0..1 (0-0.6 day, 0.6-0.75 dusk, 0.75-1.0 night)
+  dayPhase: DayPhase;
+  dayCount: number;
+  players: OtherPlayerState[];
+  resources: ResourceNodeState[];
+  mobs: MobState[];
+  structures: StructureState[];
+}
+
+export interface FloatingTextEvent {
+  x: number;
+  y: number;
+  text: string;
+  color: string;
+}
+
+export interface WorldActionEvent {
+  actorType: 'player' | 'mob';
+  actorId: string;
+  targetType?: 'mob' | 'resource' | 'player';
+  targetId?: string;
+  targetX: number;
+  targetY: number;
+  kind: 'attack' | 'gather';
+}
+
+export interface MarketListing {
+  id: string;
+  sellerId: string;
+  sellerName: string;
+  item: InventoryItem;
+  priceShells: number;
+  createdAt: number;
+}
+
+export interface ShopPackage {
+  id: string;
+  code: string;
+  name: string;
+  nameTh: string;
+  description: string;
+  category: 'pack' | 'pass' | 'convenience' | 'cosmetic' | 'topup';
+  priceThb?: number;
+  priceAmber?: number;
+  amberGrant?: number;
+  vipDays?: number;
+  bagSlotsAdd?: number;
+  skinUnlock?: string;
+  items?: { itemId: string; quantity: number }[];
+  oneTimeOnly?: boolean;
+  badge?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  channel: 'global' | 'trade' | 'system';
+  senderName: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface P2PTradeOffer {
+  id: string;
+  fromCharId: string;
+  fromName: string;
+  toCharId: string;
+  toName: string;
+  itemUid: string;
+  itemSnapshot: InventoryItem;
+  requestShells: number;
+  status: 'pending' | 'accepted' | 'declined' | 'cancelled';
+  createdAt: number;
+}
+
+export interface QuestProgress {
+  id: string;
+  order: number;
+  titleTh: string;
+  descriptionTh: string;
+  hintTh: string;
+  rewardText: string;
+  completed: boolean;
+  claimed: boolean;
+}

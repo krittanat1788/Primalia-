@@ -1,0 +1,49 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    font-family: 'Noto Sans Thai', system-ui, sans-serif;
+    background-color: #12100e;
+    color: #ede3d2;
+  }
+}
+
+/* Don't Starve inspired sketchy parchment border */
+.dst-panel {
+  background: linear-gradient(180deg, rgba(36, 30, 25, 0.96) 0%, rgba(24, 20, 17, 0.98) 100%);
+  border: 2px solid #6b5844;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(237, 227, 210, 0.12);
+}
+
+.dst-button {
+  background: linear-gradient(180deg, #4b392a 0%, #33261c 100%);
+  border: 1.5px solid #8a7054;
+  transition: all 0.15s ease;
+}
+
+.dst-button:hover:not(:disabled) {
+  background: linear-gradient(180deg, #5e4734 0%, #3f2f22 100%);
+  border-color: #c2a078;
+}
+
+.dst-button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Custom thin scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #1a1512;
+}
+::-webkit-scrollbar-thumb {
+  background: #5b4938;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #7c644d;
+}
