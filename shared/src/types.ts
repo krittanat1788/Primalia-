@@ -76,8 +76,22 @@ export interface RecipeDef {
 export interface AutoFarmConfig {
   enabled: boolean;
   mode: AutoFarmMode;
-  autoEatThreshold: number; // 0-100 hunger %
-  autoHealThreshold: number; // 0-100 hp %
+  autoEatThreshold: number; // 0-100 hunger %, 0 = off
+  autoHealThreshold: number; // 0-100 hp %, 0 = off
+  // Missing on characters saved before these options existed
+  skipTargets?: string[]; // mob / resource types to leave alone
+  priority?: 'nearest' | 'mobs' | 'resources';
+  radius?: number; // how far to roam from where Auto was started, 0 = whole island
+  stopWhenBagFull?: boolean;
+}
+
+export interface AutoFarmTarget {
+  id: string; // mob defId or resource type
+  kind: 'mob' | 'resource';
+  nameTh: string;
+  islands: string[];
+  nightOnly?: boolean;
+  drops: string[]; // item ids
 }
 
 export interface CharacterSkills {

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { X, Hammer, ShoppingBag, Store, Bot, Map, Wrench, Sparkles, Crown, ArrowLeftRight } from 'lucide-react';
+import { Hammer, ShoppingBag, Store, Bot, Map, Wrench, Crown, ArrowLeftRight } from 'lucide-react';
 import type {
   AutoFarmConfig,
+  AutoFarmTarget,
   CharacterState,
   InventoryItem,
   IslandDef,
@@ -12,11 +13,26 @@ import type {
   ShopPackage,
   TraitDef,
 } from '../../../shared/src/types';
+import { isHotbarItem, slotHolds, type HotbarSlots } from './Hotbar';
+import { ItemIcon } from './ItemIcon';
+import { AutoFarmPanel } from './AutoFarmPanel';
+import { GameWindow } from './GameWindow';
 
-export type ActivePanel = 'bag' | 'craft' | 'autofarm' | 'market' | 'shop' | 'islands' | null;
+export type PanelId = 'bag' | 'craft' | 'autofarm' | 'market' | 'shop' | 'islands';
+
+const WINDOWS: Record<PanelId, { Icon: typeof Hammer; width: number; defaultX: number }> = {
+  bag: { Icon: ShoppingBag, width: 600, defaultX: 0.97 },
+  craft: { Icon: Hammer, width: 560, defaultX: 0.03 },
+  autofarm: { Icon: Bot, width: 640, defaultX: 0.1 },
+  market: { Icon: Store, width: 660, defaultX: 0.4 },
+  shop: { Icon: Crown, width: 640, defaultX: 0.6 },
+  islands: { Icon: Map, width: 640, defaultX: 0.5 },
+};
 
 interface PanelsProps {
-  activePanel: ActivePanel;
+  panel: PanelId;
+  zIndex: number;
+  onFocus: () => void;
   onClose: () => void;
   character: CharacterState;
   inventory: InventoryItem[];
@@ -24,9 +40,12 @@ interface PanelsProps {
   traitsMap: Record<string, TraitDef>;
   recipes: RecipeDef[];
   islands: IslandDef[];
+  autoFarmTargets: AutoFarmTarget[];
   marketListings: MarketListing[];
   tradeOffers: P2PTradeOffer[];
   shopState: { packages: ShopPackage[]; purchasedOneTime: string[]; unlockedSkins: string[] } | null;
+  hotbarSlots: HotbarSlots;
+  onAssignHotbar: (index: number, item: InventoryItem | null) => void;
   onEquip: (uid: string) => void;
   onUse: (uid: string) => void;
   onRepair: (uid: string) => void;
@@ -52,7 +71,7 @@ const rarityBorder: Record<string, string> = {
 };
 
 export const GamePanels: React.FC<PanelsProps> = (props) => {
-  const { activePanel, onClose, character, inventory, itemsMap, traitsMap } = props;
+  const { panel: activePanel, onClose, character, inventory, itemsMap, traitsMap } = props;
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [sellPrice, setSellPrice] = useState('50');
   const [tradeTarget, setTradeTarget] = useState('');
@@ -61,7 +80,15 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
   const [marketSearch, setMarketSearch] = useState('');
   const [marketCat, setMarketCat] = useState('all');
 
-  if (!activePanel) return null;
+  const { Icon, width, defaultX } = WINDOWS[activePanel];
+  const titles: Record<PanelId, string> = {
+    bag: `กระเป๋า & อุปกรณ์ (${inventory.length}/${character.bagSlots})`,
+    craft: `โต๊ะคราฟต์สืบทอด Trait (Craft Lv.${character.skills.craft.level})`,
+    autofarm: 'ตั้งค่า Auto-Farm',
+    market: 'ตลาดกลาง & เทรดผู้เล่น',
+    shop: 'ร้านค้าเติมเงิน & แพคเกจ',
+    islands: 'แผนที่เกาะ (Island Hopping)',
+  };
 
   const selectedItem = inventory.find((i) => i.uid === selectedUid) || null;
   const selectedDef = selectedItem ? itemsMap[selectedItem.itemId] : null;
@@ -88,33 +115,16 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-3">
-      <div className="dst-panel w-full max-w-3xl max-h-[85vh] rounded-2xl flex flex-col overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-stone-700/80 bg-black/30">
-          <div className="flex items-center gap-2.5">
-            {activePanel === 'bag' && <ShoppingBag className="w-5 h-5 text-amber-400" />}
-            {activePanel === 'craft' && <Hammer className="w-5 h-5 text-amber-400" />}
-            {activePanel === 'autofarm' && <Bot className="w-5 h-5 text-amber-400" />}
-            {activePanel === 'market' && <Store className="w-5 h-5 text-amber-400" />}
-            {activePanel === 'shop' && <Crown className="w-5 h-5 text-amber-400" />}
-            {activePanel === 'islands' && <Map className="w-5 h-5 text-amber-400" />}
-            <h2 className="font-display text-lg font-bold text-amber-100">
-              {activePanel === 'bag' && `กระเป๋า & อุปกรณ์ (${inventory.length}/${character.bagSlots})`}
-              {activePanel === 'craft' && `โต๊ะคราฟต์สืบทอด Trait (Craft Lv.${character.skills.craft.level})`}
-              {activePanel === 'autofarm' && 'ตั้งค่าระบบ Auto-Farm (Server-Side)'}
-              {activePanel === 'market' && 'ตลาดกลาง & เทรดผู้เล่น'}
-              {activePanel === 'shop' && 'ร้านค้าเติมเงิน & แพคเกจ'}
-              {activePanel === 'islands' && 'แผนที่เกาะ (Island Hopping)'}
-            </h2>
-          </div>
-          <button onClick={onClose} className="p-1.5 rounded-lg hover:bg-stone-800 text-stone-400 hover:text-white">
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4">
+    <GameWindow
+      id={activePanel}
+      title={titles[activePanel]}
+      icon={<Icon className="w-5 h-5 shrink-0" />}
+      width={width}
+      defaultX={defaultX}
+      zIndex={props.zIndex}
+      onFocus={props.onFocus}
+      onClose={onClose}
+    >
           {/* === INVENTORY PANEL === */}
           {activePanel === 'bag' && (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -132,7 +142,7 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                       }`}
                     >
                       <div className="flex items-start justify-between">
-                        <span className="text-2xl leading-none">{def.icon}</span>
+                        <ItemIcon def={def} size={44} />
                         <span className="text-xs font-bold text-stone-300">x{item.quantity}</span>
                       </div>
                       <div className="text-xs font-semibold mt-1.5 truncate text-parchment">{def.nameTh}</div>
@@ -162,7 +172,7 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                 {selectedItem && selectedDef ? (
                   <div>
                     <div className="flex items-center gap-2.5">
-                      <span className="text-3xl">{selectedDef.icon}</span>
+                      <ItemIcon def={selectedDef} size={60} />
                       <div>
                         <div className="font-bold text-amber-100">{selectedDef.nameTh}</div>
                         <div className="text-[11px] text-stone-400 capitalize">
@@ -215,6 +225,33 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                         >
                           <Wrench className="w-3.5 h-3.5" /> ซ่อมแซม ({25 + selectedItem.repairCount * 20} Shells)
                         </button>
+                      )}
+
+                      {isHotbarItem(selectedDef) && (
+                        <div>
+                          <div className="text-[11px] font-semibold text-amber-300 mb-1">ตั้งคีย์ลัด</div>
+                          <div className="grid grid-cols-8 gap-1">
+                            {props.hotbarSlots.map((slot, i) => {
+                              const here = slotHolds(slot, selectedItem, selectedDef);
+                              return (
+                                <button
+                                  key={i}
+                                  onClick={() => props.onAssignHotbar(i, here ? null : selectedItem)}
+                                  title={here ? 'เอาออกจากช่องนี้' : slot ? `แทนที่ ${itemsMap[slot.itemId]?.nameTh ?? ''}` : 'ช่องว่าง'}
+                                  className={`py-1 rounded border text-xs font-bold ${
+                                    here
+                                      ? 'bg-amber-600 border-amber-300 text-white'
+                                      : slot
+                                      ? 'bg-stone-800 border-stone-500 text-stone-200 hover:border-amber-400'
+                                      : 'bg-black/40 border-stone-700 text-stone-500 hover:border-amber-400'
+                                  }`}
+                                >
+                                  {i + 1}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
 
                       {/* Sell on Auction House */}
@@ -300,7 +337,7 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                     <div>
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2.5">
-                          <span className="text-2xl">{resDef.icon}</span>
+                          <ItemIcon def={resDef} size={48} />
                           <div>
                             <div className="font-bold text-sm text-amber-100">
                               {resDef.nameTh} {r.resultQuantity > 1 ? `x${r.resultQuantity}` : ''}
@@ -326,11 +363,11 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                           return (
                             <span
                               key={ing.itemId}
-                              className={`px-2 py-0.5 rounded text-[11px] border ${
+                              className={`px-2 py-0.5 rounded text-[11px] border inline-flex items-center gap-1 ${
                                 ok ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-200' : 'bg-red-950/40 border-red-800/60 text-red-300'
                               }`}
                             >
-                              {ingDef?.icon} {ingDef?.nameTh} {have}/{ing.quantity}
+                              {ingDef && <ItemIcon def={ingDef} size={20} />} {ingDef?.nameTh} {have}/{ing.quantity}
                             </span>
                           );
                         })}
@@ -351,95 +388,14 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
 
           {/* === AUTO-FARM PANEL === */}
           {activePanel === 'autofarm' && (
-            <div className="space-y-4">
-              <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-700/50 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="font-bold text-amber-200 flex items-center gap-2">
-                    <Sparkles className="w-4 h-4" /> สถานะ Auto-Farm: {character.autoFarm.enabled ? 'กำลังทำงาน' : 'ปิดอยู่'}
-                  </div>
-                  <div className="text-xs text-stone-300 mt-0.5">
-                    Fatigue คงเหลือ: <span className="font-bold text-amber-300">{character.fatigue}/{character.maxFatigue}</span>{' '}
-                    {isVip ? '(โบนัส Monthly Pass +60)' : '(อัปเกรด Monthly Pass เพื่อเพิ่มเป็น 160)'}
-                  </div>
-                </div>
-                <button
-                  onClick={() =>
-                    props.onUpdateAutoFarm({
-                      ...character.autoFarm,
-                      enabled: !character.autoFarm.enabled,
-                    })
-                  }
-                  className={`px-5 py-2.5 rounded-xl font-bold text-sm transition ${
-                    character.autoFarm.enabled
-                      ? 'bg-red-700 hover:bg-red-600 text-white'
-                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  }`}
-                >
-                  {character.autoFarm.enabled ? 'หยุด Auto-Farm' : 'เริ่ม Auto-Farm ทันที'}
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                {[
-                  { id: 'both', title: 'ฟาร์มผสม (แนะนำ)', desc: 'ตีมอนสเตอร์และเก็บทรัพยากรใกล้ตัว' },
-                  { id: 'mobs', title: 'เน้นล่ามอนสเตอร์', desc: 'เก็บ EXP, Shells, เนื้อ และเขี้ยว' },
-                  { id: 'resources', title: 'เน้นเก็บทรัพยากร', desc: 'ตัดไม้ ขุดแร่ เก็บเบอร์รี่และเส้นใย' },
-                ].map((opt) => (
-                  <button
-                    key={opt.id}
-                    onClick={() =>
-                      props.onUpdateAutoFarm({
-                        ...character.autoFarm,
-                        mode: opt.id as AutoFarmConfig['mode'],
-                      })
-                    }
-                    className={`p-3 rounded-xl border text-left transition ${
-                      character.autoFarm.mode === opt.id
-                        ? 'bg-amber-900/50 border-amber-400 text-amber-100'
-                        : 'bg-black/40 border-stone-700 text-stone-300 hover:border-stone-500'
-                    }`}
-                  >
-                    <div className="font-bold text-sm">{opt.title}</div>
-                    <div className="text-[11px] text-stone-400 mt-1">{opt.desc}</div>
-                  </button>
-                ))}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 rounded-xl bg-black/40 border border-stone-700/70">
-                <div>
-                  <label className="text-xs text-stone-300 flex justify-between">
-                    <span>กินอาหารอัตโนมัติเมื่อ Hunger ต่ำกว่า</span>
-                    <span className="font-bold text-amber-300">{character.autoFarm.autoEatThreshold}%</span>
-                  </label>
-                  <input
-                    type="range"
-                    min={10}
-                    max={80}
-                    value={character.autoFarm.autoEatThreshold}
-                    onChange={(e) =>
-                      props.onUpdateAutoFarm({ ...character.autoFarm, autoEatThreshold: Number(e.target.value) })
-                    }
-                    className="w-full mt-2 accent-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-stone-300 flex justify-between">
-                    <span>กดยาฟื้นพลังอัตโนมัติเมื่อ HP ต่ำกว่า</span>
-                    <span className="font-bold text-emerald-300">{character.autoFarm.autoHealThreshold}%</span>
-                  </label>
-                  <input
-                    type="range"
-                    min={20}
-                    max={85}
-                    value={character.autoFarm.autoHealThreshold}
-                    onChange={(e) =>
-                      props.onUpdateAutoFarm({ ...character.autoFarm, autoHealThreshold: Number(e.target.value) })
-                    }
-                    className="w-full mt-2 accent-emerald-500"
-                  />
-                </div>
-              </div>
-            </div>
+            <AutoFarmPanel
+              character={character}
+              targets={props.autoFarmTargets}
+              islands={props.islands}
+              itemsMap={itemsMap}
+              isVip={isVip}
+              onUpdate={props.onUpdateAutoFarm}
+            />
           )}
 
           {/* === MARKET & P2P TRADE PANEL === */}
@@ -515,7 +471,7 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                             className="p-3 rounded-xl bg-black/40 border border-stone-700/80 flex items-center justify-between gap-3"
                           >
                             <div className="flex items-center gap-3">
-                              <span className="text-2xl">{def.icon}</span>
+                              <ItemIcon def={def} size={48} />
                               <div>
                                 <div className="font-bold text-sm text-amber-100">
                                   {def.nameTh} x{l.item.quantity}
@@ -566,8 +522,8 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                             <div className="text-xs font-bold text-sky-300">
                               {incoming ? `ได้รับคำขอจาก ${o.fromName}` : `ส่งคำขอถึง ${o.toName}`}
                             </div>
-                            <div className="text-sm font-bold text-parchment mt-0.5">
-                              {def?.icon} {def?.nameTh} x{o.itemSnapshot.quantity} ↔ {o.requestShells} Shells
+                            <div className="text-sm font-bold text-parchment mt-0.5 flex items-center gap-1.5">
+                              {def && <ItemIcon def={def} size={32} />} {def?.nameTh} x{o.itemSnapshot.quantity} ↔ {o.requestShells} Shells
                             </div>
                             {renderTraitBadges(o.itemSnapshot)}
                           </div>
@@ -690,8 +646,6 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
               })}
             </div>
           )}
-        </div>
-      </div>
-    </div>
+    </GameWindow>
   );
 };

@@ -7,6 +7,7 @@ import { ITEM_LIST } from './configs/items.js';
 import { TRAIT_LIST } from './configs/traits.js';
 import { RECIPES } from './configs/recipes.js';
 import { ISLAND_LIST } from './configs/islands.js';
+import { AUTOFARM_TARGETS, sanitizeAutoFarm } from './configs/autofarm.js';
 import {
   getCharacterState,
   getInventory,
@@ -79,6 +80,7 @@ app.get('/api/configs', (_req, res) => {
     traits: TRAIT_LIST,
     recipes: RECIPES,
     islands: ISLAND_LIST,
+    autoFarmTargets: AUTOFARM_TARGETS,
   });
 });
 
@@ -310,7 +312,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('player:autofarm', (config) => {
-    const updated = world.updateAutoFarm(auth.characterId, config);
+    const updated = world.updateAutoFarm(auth.characterId, sanitizeAutoFarm(config));
     socket.emit('player:update', {
       character: updated,
       inventory: getInventory(auth.characterId),
