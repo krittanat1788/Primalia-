@@ -281,6 +281,13 @@ io.use((socket, next) => {
     next(new Error('Unauthorized'));
     return;
   }
+  // A signed token can outlive its character (e.g. after a database reset)
+  try {
+    getCharacterState(payload.characterId);
+  } catch (err: any) {
+    next(err);
+    return;
+  }
   (socket as any).auth = payload;
   next();
 });
