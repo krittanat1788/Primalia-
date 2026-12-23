@@ -879,7 +879,10 @@ export class WorldManager {
     const { autoHealThreshold, autoEatThreshold } = p.autoFarm;
     if (autoHealThreshold > 0 && hpPct <= autoHealThreshold) {
       const inv = getInventory(p.characterId);
-      const salve = inv.find((i) => ITEMS[i.itemId]?.category === 'consumable' || ITEMS[i.itemId]?.baseStats?.healHp);
+      // Medicine first; food that heals only when there is none
+      const salve =
+        inv.find((i) => ITEMS[i.itemId]?.category === 'consumable') ??
+        inv.find((i) => ITEMS[i.itemId]?.category === 'food' && ITEMS[i.itemId]?.baseStats?.healHp);
       if (salve) {
         try {
           useConsumableItem(p.characterId, salve.uid);
