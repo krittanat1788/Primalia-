@@ -1,4 +1,5 @@
 import * as PIXI from 'pixi.js';
+import { getCutoutRig, RiggedCutout } from './cutoutRig';
 
 export const SPRITE_MANIFEST: Record<string, string> = {
   player_default: '/assets/sprites/player_default.png',
@@ -60,9 +61,15 @@ function buildCutoutSprite(
 
   const tex = loadedTextures.get(texKey);
   if (tex) {
-    const sprite = new PIXI.Sprite(tex);
+    const rig = getCutoutRig(texKey);
+    let sprite: PIXI.Sprite | RiggedCutout;
+    if (rig) {
+      sprite = new RiggedCutout(tex, rig, 0.5, 0.94);
+    } else {
+      sprite = new PIXI.Sprite(tex);
+      sprite.anchor.set(0.5, 0.94);
+    }
     sprite.name = 'visual';
-    sprite.anchor.set(0.5, 0.94);
     const scale = targetHeight / Math.max(1, tex.height);
     sprite.scale.set(scale);
     (sprite as any).baseScale = scale;
