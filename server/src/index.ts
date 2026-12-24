@@ -328,8 +328,8 @@ io.on('connection', (socket) => {
     world.setMoveTarget(auth.characterId, Number(x), Number(y));
   });
 
-  on('player:interact', ({ targetType, targetId }: { targetType: 'resource' | 'mob'; targetId: string }) => {
-    world.interactTarget(auth.characterId, targetType, targetId);
+  on('player:interact', ({ targetType, targetId, repeat }: { targetType: 'resource' | 'mob'; targetId: string; repeat?: boolean }) => {
+    world.interactTarget(auth.characterId, targetType, targetId, repeat === true);
   });
 
   on('player:autofarm', (config) => {

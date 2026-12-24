@@ -19,9 +19,12 @@ export const SPRITE_MANIFEST: Record<string, string> = {
   struct_workbench: '/assets/sprites/struct_workbench.png',
   struct_torch_post: '/assets/sprites/struct_torch_post.png',
   struct_tent: '/assets/sprites/struct_tent.png',
+  held_torch: '/assets/sprites/held_torch.png',
   ground_meadow: '/assets/sprites/ground_meadow.png',
   ground_wildwood: '/assets/sprites/ground_wildwood.png',
 };
+
+const TORCH_HEIGHT = 40; // in world pixels, like the character heights below
 
 const loadedTextures = new Map<string, PIXI.Texture>();
 let loadPromise: Promise<void> | null = null;
@@ -88,6 +91,41 @@ function buildCutoutSprite(
 export function createPlayerSprite(skin: string, _isSelf: boolean): PIXI.Container {
   const key = skin === 'plague' ? 'player_plague' : skin === 'hunter' ? 'player_hunter' : 'player_default';
   return buildCutoutSprite(key, 86, 22, 9);
+}
+
+/** A torch for the free hand; it stands on the bottom of its handle. */
+export function createTorchSprite(): PIXI.Container {
+  const container = new PIXI.Container();
+  container.name = 'torch';
+  const tex = loadedTextures.get('held_torch');
+  if (tex) {
+    const stick = new PIXI.Sprite(tex);
+    stick.anchor.set(0.5, 0.86);
+    stick.scale.set(TORCH_HEIGHT / tex.height);
+    container.addChild(stick);
+  }
+  const flame = new PIXI.Graphics();
+  flame.name = 'flame';
+  flame.y = -TORCH_HEIGHT * 0.76;
+  container.addChild(flame);
+  return container;
+}
+
+/** One frame of the flame: an ink outline, then orange, then a pale core, all licking upwards. */
+export function drawFlame(flame: PIXI.Graphics, t: number) {
+  flame.clear();
+  const tongue = (w: number, h: number, sway: number) =>
+    flame
+      .moveTo(-w, 0)
+      .bezierCurveTo(-w * 1.2, -h * 0.45, -w * 0.2 + sway * 0.4, -h * 0.6, sway, -h)
+      .bezierCurveTo(w * 0.5 + sway * 0.4, -h * 0.65, w * 1.3, -h * 0.4, w, 0)
+      .bezierCurveTo(w * 0.6, h * 0.16, -w * 0.6, h * 0.16, -w, 0);
+  const h = 17 + Math.sin(t * 11) * 1.8 + Math.sin(t * 17.3) * 1.2;
+  const sway = Math.sin(t * 7.1) * 2.2 + Math.sin(t * 12.7) * 1.1;
+  tongue(6.6, h + 2.5, sway).fill(0x1a0f08);
+  tongue(5.2, h, sway).fill(0xe2641a);
+  tongue(3.6, h * 0.72, sway * 0.7).fill(0xf7a928);
+  tongue(1.9, h * 0.42, sway * 0.4).fill(0xfff0b0);
 }
 
 export function createResourceSprite(type: string): PIXI.Container {

@@ -191,7 +191,7 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                     )}
 
                     <div className="mt-4 space-y-2">
-                      {['weapon', 'tool', 'armor'].includes(selectedDef.category) && (
+                      {['weapon', 'tool', 'armor', 'light'].includes(selectedDef.category) && (
                         <button
                           onClick={() => props.onEquip(selectedItem.uid)}
                           className="w-full py-2 rounded-lg dst-button text-xs font-bold text-amber-100"
@@ -445,6 +445,7 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                       <option value="weapon">อาวุธ</option>
                       <option value="tool">เครื่องมือ</option>
                       <option value="armor">ชุดเกราะ</option>
+                      <option value="light">แสงสว่าง</option>
                       <option value="food">อาหาร</option>
                     </select>
                     <button

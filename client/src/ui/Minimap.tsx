@@ -1,14 +1,23 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2 } from 'lucide-react';
-import type { WorldSnapshot } from '../../../shared/src/types';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Maximize2, Minimize2, Minus, Plus } from 'lucide-react';
+import type { ExploredMap, WorldSnapshot } from '../../../shared/src/types';
+import { GROUND_INSET, insetCoast } from '../game/islandGround';
+import { getDarkness, getLights, isVisible, paintDarkness } from '../game/nightLight';
 
 const GROUND: Record<string, string> = { meadow: '#cdbd86', wildwood: '#b3b38a', home: '#d9c394' };
+
+const SEA = '#7d9a94';
+const SAND = '#e6d7a8';
+// World pixels across the map: the closest look, and where the small map starts
+const MIN_SPAN = 1200;
+const START_SPAN = 2300;
+const ZOOM_STEP = 1.35;
 
 const RING = { self: '#f59e0b', player: '#0284c7', mob: '#dc2626', night: '#9333ea' };
 
 // Square crop of a face, as fractions of the sprite: left, top, side (side is relative to width)
 type Crop = [number, number, number];
-const FACE: Record<string, { file: string; crop: Crop }> = {
+export const FACE: Record<string, { file: string; crop: Crop }> = {
   default: { file: 'player_default', crop: [0.08, 0, 0.76] },
   hunter: { file: 'player_hunter', crop: [0.08, 0, 0.72] },
   plague: { file: 'player_plague', crop: [0.12, 0.02, 0.62] },
@@ -94,7 +103,7 @@ function buildMarkers(snap: WorldSnapshot, selfCharId: string, zoom: number): Ma
     if (p.id !== selfCharId) addFace(p.skin, 'default', p.x, p.y, 23, RING.player, `Lv.${p.level} ${p.name}`);
   }
   const me = snap.players.find((p) => p.id === selfCharId);
-  if (me) addFace(me.skin, 'default', me.x, me.y, 29, RING.self, 'คุณอยู่ตรงนี้');
+  if (me) addFace(me.skin, 'default', me.x, me.y, Math.max(29, 20 / zoom), RING.self, 'คุณอยู่ตรงนี้');
   return out;
 }
 
@@ -105,26 +114,64 @@ const Legend: React.FC<{ color: string; label: string }> = ({ color, label }) =>
   </span>
 );
 
+const UNEXPLORED = 'rgb(12,10,8)';
+
+/** The unexplored part of the island as a picture with one pixel per grid cell, and a lookup for it. */
+function buildFog(map: ExploredMap | null) {
+  if (!map) return null;
+  const bits = atob(map.bits);
+  const seen = (i: number) => (bits.charCodeAt(i >> 3) >> (i & 7)) & 1;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = map.size;
+  const g = canvas.getContext('2d')!;
+  g.fillStyle = UNEXPLORED;
+  for (let i = 0; i < map.size * map.size; i++) {
+    if (!seen(i)) g.fillRect(i % map.size, Math.floor(i / map.size), 1, 1);
+  }
+  const isExplored = (x: number, y: number) =>
+    Boolean(seen(Math.floor((y - map.origin) / map.cell) * map.size + Math.floor((x - map.origin) / map.cell)));
+  return { canvas, isExplored, origin: map.origin, span: map.cell * map.size };
+}
+
+const MAP_BUTTON = 'p-1 rounded bg-black/60 hover:bg-black/80 text-amber-200 disabled:opacity-40';
+
 interface MinimapProps {
   snapshot: WorldSnapshot;
+  explored: ExploredMap | null;
   selfCharId: string;
   onMove: (x: number, y: number) => void;
 }
 
-export const Minimap: React.FC<MinimapProps> = ({ snapshot, selfCharId, onMove }) => {
+export const Minimap: React.FC<MinimapProps> = ({ snapshot, explored, selfCharId, onMove }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const darkRef = useRef<HTMLCanvasElement | null>(null);
   const [large, setLarge] = useState(false);
+  const [chosenSpan, setChosenSpan] = useState(START_SPAN);
   const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
   const { island } = snapshot;
-  const width = large ? 440 : 240;
-  const zoom = large ? 1.5 : 1;
-  const scale = width / island.width;
-  const height = Math.round(island.height * scale);
+  const fog = useMemo(() => buildFog(explored?.islandId === island.id ? explored : null), [explored, island.id]);
+  const width = large ? 520 : 240;
+  const height = large ? 330 : 170;
+  // Zoomed all the way out the whole island fits; closer in, the view follows the player but stays on the map
+  const fullSpan = Math.max(island.width, (island.height * width) / height);
+  const span = Math.min(chosenSpan, fullSpan);
+  const scale = width / span;
+  const zoom = Math.max(0.42, Math.min(1.3, scale * 10)); // marks shrink with the map
+  const self = snapshot.players.find((p) => p.id === selfCharId);
+  const viewStart = (centre: number, size: number, start: number, total: number) =>
+    size >= total ? start + (total - size) / 2 : Math.max(start, Math.min(start + total - size, centre - size / 2));
+  const left = viewStart(self?.x ?? 0, span, island.left, island.width);
+  const top = viewStart(self?.y ?? 0, height / scale, island.top, island.height);
+  const zoomBy = (factor: number) => setChosenSpan(Math.max(MIN_SPAN, Math.min(fullSpan, span * factor)));
+  const mapX = (x: number) => (x - left) * scale;
+  const mapY = (y: number) => (y - top) * scale;
 
-  const markers = buildMarkers(snapshot, selfCharId, zoom);
+  // Unexplored land and the dark hide everything but your own marker, so you can still find the way to a fire
+  const isSelf = (m: Marker) => m.face?.ring === RING.self;
+  const markers = buildMarkers(snapshot, selfCharId, zoom).filter((m) => isSelf(m) || (fog?.isExplored(m.x, m.y) && isVisible(snapshot, m.x, m.y)));
   // Topmost marker under the pointer
   const hovered = pointer
-    ? [...markers].reverse().find((m) => Math.hypot(m.x * scale - pointer.x, m.y * scale - pointer.y) < m.size / 2 + 1)
+    ? [...markers].reverse().find((m) => Math.hypot(mapX(m.x) - pointer.x, mapY(m.y) - pointer.y) < m.size / 2 + 1)
     : undefined;
 
   useEffect(() => {
@@ -136,21 +183,55 @@ export const Minimap: React.FC<MinimapProps> = ({ snapshot, selfCharId, onMove }
     canvas.height = height * dpr;
     g.scale(dpr, dpr);
 
-    g.fillStyle = GROUND[island.biome] ?? GROUND.meadow;
+    g.fillStyle = SEA;
     g.fillRect(0, 0, width, height);
+    const trace = (points: number[]) => {
+      g.beginPath();
+      for (let i = 0; i < points.length; i += 2) g.lineTo(mapX(points[i]), mapY(points[i + 1]));
+      g.closePath();
+    };
+    trace(island.coast);
+    g.fillStyle = SAND;
+    g.fill();
+    g.lineWidth = 2;
+    g.strokeStyle = '#2b2018';
+    g.stroke();
+    trace(insetCoast(island, GROUND_INSET));
+    g.fillStyle = GROUND[island.biome] ?? GROUND.meadow;
+    g.fill();
 
-    const me = snapshot.players.find((p) => p.id === selfCharId);
-    if (me) {
+    if (self) {
       // Area currently visible on screen (the world is drawn 1:1)
       const vw = window.innerWidth * scale;
       const vh = window.innerHeight * scale;
       g.fillStyle = 'rgba(255,250,230,0.38)';
-      g.fillRect(me.x * scale - vw / 2, me.y * scale - vh / 2, vw, vh);
+      g.fillRect(mapX(self.x) - vw / 2, mapY(self.y) - vh / 2, vw, vh);
     }
-    for (const m of markers) {
+    const drawMarker = (m: Marker) => {
       const icon = getIcon(m.file, Math.round(m.size * dpr), m.face);
-      if (icon) g.drawImage(icon, m.x * scale - m.size / 2, m.y * scale - m.size / 2, m.size, m.size);
+      if (icon) g.drawImage(icon, mapX(m.x) - m.size / 2, mapY(m.y) - m.size / 2, m.size, m.size);
+    };
+    markers.filter((m) => !isSelf(m)).forEach(drawMarker);
+
+    if (fog) {
+      g.drawImage(fog.canvas, mapX(fog.origin), mapY(fog.origin), fog.span * scale, fog.span * scale);
+    } else {
+      g.fillStyle = UNEXPLORED;
+      g.fillRect(0, 0, width, height);
     }
+
+    const darkness = getDarkness(snapshot);
+    if (darkness > 0) {
+      const dark = (darkRef.current ??= document.createElement('canvas'));
+      if (dark.width !== width || dark.height !== height) {
+        dark.width = width;
+        dark.height = height;
+      }
+      const lights = getLights(snapshot).map((l) => ({ x: mapX(l.x), y: mapY(l.y), r: l.r * scale }));
+      paintDarkness(dark.getContext('2d')!, darkness, lights);
+      g.drawImage(dark, 0, 0, width, height);
+    }
+    markers.filter(isSelf).forEach(drawMarker);
   });
 
   return (
@@ -165,18 +246,30 @@ export const Minimap: React.FC<MinimapProps> = ({ snapshot, selfCharId, onMove }
             setPointer({ x: e.clientX - box.left, y: e.clientY - box.top });
           }}
           onPointerLeave={() => setPointer(null)}
+          onWheel={(e) => zoomBy(e.deltaY > 0 ? ZOOM_STEP : 1 / ZOOM_STEP)}
           onClick={(e) => {
             const box = e.currentTarget.getBoundingClientRect();
-            onMove((e.clientX - box.left) / scale, (e.clientY - box.top) / scale);
+            onMove(left + (e.clientX - box.left) / scale, top + (e.clientY - box.top) / scale);
           }}
         />
-        <button
-          onClick={() => setLarge((v) => !v)}
-          title={large ? 'ย่อแผนที่' : 'ขยายแผนที่'}
-          className="absolute top-1 right-1 p-1 rounded bg-black/60 hover:bg-black/80 text-amber-200"
-        >
-          {large ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-        </button>
+        <div className="absolute top-1 right-1 flex flex-col gap-1">
+          <button
+            onClick={() => {
+              setLarge(!large);
+              setChosenSpan(large ? START_SPAN : Infinity); // the large map opens on the whole island
+            }}
+            title={large ? 'ย่อแผนที่' : 'ขยายแผนที่'}
+            className={MAP_BUTTON}
+          >
+            {large ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button onClick={() => zoomBy(1 / ZOOM_STEP)} disabled={span <= MIN_SPAN} title="ซูมเข้า" className={MAP_BUTTON}>
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+          <button onClick={() => zoomBy(ZOOM_STEP)} disabled={span >= fullSpan} title="ซูมออก" className={MAP_BUTTON}>
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
       <div className="h-5 pt-1 px-1 text-[10px] text-stone-300 leading-none flex items-center justify-between whitespace-nowrap overflow-hidden">
         {hovered ? (

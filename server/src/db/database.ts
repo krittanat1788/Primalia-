@@ -117,6 +117,13 @@ db.exec(`
     claimed_at INTEGER NOT NULL,
     PRIMARY KEY (character_id, quest_id)
   );
+
+  CREATE TABLE IF NOT EXISTS explored_maps (
+    character_id TEXT NOT NULL,
+    island_id TEXT NOT NULL,
+    bits TEXT NOT NULL,
+    PRIMARY KEY (character_id, island_id)
+  );
 `);
 
 export function runInTransaction<T>(fn: () => T): T {

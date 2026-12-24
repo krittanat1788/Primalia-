@@ -15,6 +15,11 @@ export default {
         moss: '#5d7a4c',
         amberGem: '#f59e0b',
       },
+      cursor: {
+        pointer: 'var(--cursor-pointer)',
+        move: 'var(--cursor-move)',
+        'not-allowed': 'var(--cursor-denied)',
+      },
     },
   },
   plugins: [],

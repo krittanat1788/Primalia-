@@ -151,6 +151,19 @@ export const RECIPES: RecipeDef[] = [
     station: 'hand',
   },
   {
+    id: 'craft_torch',
+    resultItemId: 'torch',
+    resultQuantity: 1,
+    ingredients: [
+      { itemId: 'wood', quantity: 2 },
+      { itemId: 'fiber', quantity: 2 },
+    ],
+    requiredSkillLevel: 1,
+    craftExp: 10,
+    inheritsTraits: true,
+    station: 'hand',
+  },
+  {
     id: 'craft_torch_post_kit',
     resultItemId: 'torch_post_kit',
     resultQuantity: 1,

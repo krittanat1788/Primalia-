@@ -179,11 +179,11 @@ export function equipItem(characterId: string, uid: string) {
   if (!target) throw new Error('ไม่พบไอเทมในกระเป๋า');
 
   const def = ITEMS[target.itemId];
-  if (!def || !['weapon', 'tool', 'armor'].includes(def.category)) {
+  if (!def || !['weapon', 'tool', 'armor', 'light'].includes(def.category)) {
     throw new Error('ไอเทมนี้ไม่สามารถสวมใส่ได้');
   }
 
-  const slot = def.category as 'weapon' | 'tool' | 'armor';
+  const slot = def.category as 'weapon' | 'tool' | 'armor' | 'light';
   runInTransaction(() => {
     if (target.equippedSlot === slot) {
       db.prepare('UPDATE inventory_items SET equipped_slot = NULL WHERE uid = ?').run(uid);

@@ -3,6 +3,33 @@
 @tailwind utilities;
 
 @layer base {
+  /* Hand-inked cursors; the numbers are the hotspot, the keyword is the fallback */
+  :root {
+    --cursor-default: url('/cursors/default.svg') 3 2, default;
+    --cursor-pointer: url('/cursors/pointer.svg') 12 3, pointer;
+    --cursor-attack: url('/cursors/attack.svg') 2 2, crosshair;
+    --cursor-mine: url('/cursors/mine.svg') 3 18, pointer;
+    --cursor-chop: url('/cursors/chop.svg') 4 12, pointer;
+    --cursor-harvest: url('/cursors/harvest.svg') 4 12, pointer;
+    --cursor-build: url('/cursors/build.svg') 7 8, copy;
+    --cursor-move: url('/cursors/move.svg') 16 16, move;
+    --cursor-denied: url('/cursors/denied.svg') 3 2, not-allowed;
+  }
+
+  html {
+    cursor: var(--cursor-default);
+  }
+  button,
+  [role='button'],
+  select,
+  input[type='range'],
+  input[type='checkbox'] {
+    cursor: var(--cursor-pointer);
+  }
+  :disabled {
+    cursor: var(--cursor-denied);
+  }
+
   body {
     font-family: 'Noto Sans Thai', system-ui, sans-serif;
     background-color: #12100e;
@@ -14,6 +41,7 @@
 .dst-panel {
   background: linear-gradient(180deg, rgba(36, 30, 25, 0.96) 0%, rgba(24, 20, 17, 0.98) 100%);
   border: 2px solid #6b5844;
+  border-image: url('/ui/frame.svg') 24 / 14px / 4px stretch; /* lashed wooden frame */
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.75), inset 0 1px 0 rgba(237, 227, 210, 0.12);
 }
 
@@ -30,6 +58,93 @@
 
 .dst-button:active:not(:disabled) {
   transform: translateY(1px);
+}
+
+/* Hand-inked character stats */
+.ink-portrait::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: url('/ui/portrait.svg') center / 100% 100%;
+  pointer-events: none;
+}
+.ink-level {
+  z-index: 1;
+  min-width: 24px;
+  padding: 0 5px;
+  text-align: center;
+  font: 700 11px/16px 'Noto Sans Thai', sans-serif;
+  color: #fde9bf;
+  background: #6d2a17;
+  border: 2px solid #15100c;
+  border-radius: 8px 6px 9px 5px;
+}
+.ink-bar {
+  position: relative;
+  background: #14100d;
+  border-radius: 6px;
+}
+.ink-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 2px solid transparent;
+  border-image: url('/ui/bar.svg') 16 / 8px / 2px stretch;
+  pointer-events: none;
+}
+/* Paint laid on in slanted brush strokes, with a darker wet edge */
+.ink-bar-fill {
+  height: 100%;
+  border-radius: 6px;
+  border-right: 2px solid rgba(20, 16, 13, 0.6);
+  background-image: repeating-linear-gradient(112deg, rgba(20, 16, 13, 0.24) 0 2px, transparent 2px 6px, rgba(255, 240, 210, 0.1) 6px 8px, transparent 8px 13px),
+    linear-gradient(180deg, rgba(255, 240, 210, 0.22), transparent 45%, rgba(20, 16, 13, 0.4));
+  transition: width 0.2s ease;
+}
+.ink-bar-text {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 9px;
+  font-weight: 700;
+  color: #f7ebcd;
+  text-shadow: 0 0 3px #14100d, 0 1px 2px #14100d;
+}
+.ink-bar-warn .ink-bar-fill {
+  animation: ink-warn 0.9s ease-in-out infinite;
+}
+@keyframes ink-warn {
+  50% {
+    filter: brightness(1.7);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ink-bar-warn .ink-bar-fill {
+    animation: none;
+  }
+}
+
+/* World cursor follows what a click would do. !important beats the inline cursor Pixi sets. */
+.world-canvas canvas {
+  cursor: var(--cursor-default) !important;
+}
+.world-canvas[data-cursor='attack'] canvas {
+  cursor: var(--cursor-attack) !important;
+}
+.world-canvas[data-cursor='mine'] canvas {
+  cursor: var(--cursor-mine) !important;
+}
+.world-canvas[data-cursor='chop'] canvas {
+  cursor: var(--cursor-chop) !important;
+}
+.world-canvas[data-cursor='harvest'] canvas {
+  cursor: var(--cursor-harvest) !important;
+}
+.world-canvas[data-cursor='build'] canvas {
+  cursor: var(--cursor-build) !important;
 }
 
 /* Custom thin scrollbar */

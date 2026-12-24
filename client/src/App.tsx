@@ -4,7 +4,6 @@ import {
   Bot,
   Crown,
   Hammer,
-  LogOut,
   Map,
   Moon,
   Send,
@@ -12,6 +11,8 @@ import {
   Store,
   Sun,
   Sunrise,
+  Sword,
+  Swords,
 } from 'lucide-react';
 import { apiRequest, getStoredToken, setStoredToken } from './api';
 import { WorldCanvas } from './game/WorldCanvas';
@@ -19,12 +20,15 @@ import { AuthScreen } from './ui/AuthScreen';
 import { GamePanels, type PanelId } from './ui/GamePanels';
 import { hasAutoWork } from './ui/AutoFarmPanel';
 import { Hotbar, useHotbar } from './ui/Hotbar';
+import { DraggablePanel } from './ui/DraggablePanel';
 import { Minimap } from './ui/Minimap';
+import { StatPanel } from './ui/StatPanel';
 import type {
   AutoFarmConfig,
   AutoFarmTarget,
   CharacterState,
   ChatMessage,
+  ExploredMap,
   FloatingTextEvent,
   InventoryItem,
   IslandDef,
@@ -37,6 +41,7 @@ import type {
   TraitDef,
   WorldActionEvent,
   WorldSnapshot,
+  WorldUpdate,
 } from '../../shared/src/types';
 
 export function App() {
@@ -44,6 +49,7 @@ export function App() {
   const [character, setCharacter] = useState<CharacterState | null>(null);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [snapshot, setSnapshot] = useState<WorldSnapshot | null>(null);
+  const [explored, setExplored] = useState<ExploredMap | null>(null);
   const [floatingEvents, setFloatingEvents] = useState<FloatingTextEvent[]>([]);
   const [actionEvents, setActionEvents] = useState<WorldActionEvent[]>([]);
 
@@ -71,6 +77,15 @@ export function App() {
   const [chatInput, setChatInput] = useState('');
   const [chatChannel, setChatChannel] = useState<'global' | 'trade'>('global');
   const [toast, setToast] = useState<string | null>(null);
+
+  // One click = one hit, or one click = keep hitting until the target is gone
+  const [repeatAttack, setRepeatAttack] = useState(() => localStorage.getItem('wildveil_repeat_attack') === '1');
+  const toggleRepeatAttack = () => {
+    const next = !repeatAttack;
+    localStorage.setItem('wildveil_repeat_attack', next ? '1' : '0');
+    setRepeatAttack(next);
+    showToast(next ? 'ตีต่อเนื่อง: คลิกครั้งเดียว ตีจนเป้าหมายหมด (เดินเพื่อหยุด)' : 'ตีทีละครั้ง: คลิกหนึ่งครั้ง ตีหนึ่งที');
+  };
 
   const [sessionReplaced, setSessionReplaced] = useState(false);
 
@@ -136,6 +151,11 @@ export function App() {
     socket.on('world:snapshot', (snap: WorldSnapshot) => {
       setSnapshot(snap);
     });
+    socket.on('world:update', ({ islandId, ...update }: WorldUpdate) => {
+      // Anything still in flight from the island just left is dropped
+      setSnapshot((prev) => (prev?.island.id === islandId ? { ...prev, ...update } : prev));
+    });
+    socket.on('world:explored', (map: ExploredMap) => setExplored(map));
     socket.on('player:update', (data: { character: CharacterState; inventory: InventoryItem[] }) => {
       setCharacter(data.character);
       setInventory(data.inventory);
@@ -291,7 +311,9 @@ export function App() {
         actionEvents={actionEvents}
         buildItemUid={buildItemUid}
         onMove={(x, y) => socketRef.current?.emit('player:move', { x, y })}
-        onInteract={(targetType, targetId) => socketRef.current?.emit('player:interact', { targetType, targetId })}
+        onInteract={(targetType, targetId) =>
+          socketRef.current?.emit('player:interact', { targetType, targetId, repeat: repeatAttack })
+        }
         onBuildAt={(x, y) => {
           if (!buildItemUid) return;
           socketRef.current?.emit('player:build', { itemUid: buildItemUid, x, y });
@@ -302,88 +324,15 @@ export function App() {
       {/* === TOP HUD === */}
       <div className="pointer-events-none fixed top-0 inset-x-0 z-20 p-3 flex flex-wrap items-start justify-between gap-2">
         {/* Character & Survival Bars */}
-        <div className="pointer-events-auto dst-panel rounded-xl px-3.5 py-2.5 min-w-[260px]">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-full bg-amber-900/70 border border-amber-400 flex items-center justify-center font-bold text-xs text-amber-100">
-                {character.level}
-              </div>
-              <div>
-                <div className="text-sm font-bold text-amber-100 flex items-center gap-1.5">
-                  {character.name}
-                  {isVip && <Crown className="w-3.5 h-3.5 text-amber-400" />}
-                </div>
-                <div className="text-[10px] text-stone-400">
-                  ATK {character.atk} • DEF {character.def} • Gather Lv.{character.skills.gather.level}
-                </div>
-              </div>
-            </div>
-            <button
-              onClick={() => {
-                setStoredToken(null);
-                setToken(null);
-                setCharacter(null);
-              }}
-              title="ออกจากระบบ"
-              className="p-1.5 rounded hover:bg-stone-800 text-stone-400 hover:text-red-300"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 mt-2.5 text-[10px]">
-            <div>
-              <div className="flex justify-between text-red-300">
-                <span>HP</span>
-                <span>
-                  {character.hp}/{character.maxHp}
-                </span>
-              </div>
-              <div className="h-1.5 bg-stone-900 rounded overflow-hidden">
-                <div className="h-full bg-red-500 transition-all" style={{ width: `${(character.hp / character.maxHp) * 100}%` }} />
-              </div>
-            </div>
-            <div>
-              <div className="flex justify-between text-amber-300">
-                <span>Hunger</span>
-                <span>
-                  {character.hunger}/{character.maxHunger}
-                </span>
-              </div>
-              <div className="h-1.5 bg-stone-900 rounded overflow-hidden">
-                <div className="h-full bg-amber-500 transition-all" style={{ width: `${(character.hunger / character.maxHunger) * 100}%` }} />
-              </div>
-            </div>
-            <div>
-              <div className="flex justify-between text-sky-300">
-                <span>EXP</span>
-                <span>
-                  {character.exp}/{character.nextLevelExp}
-                </span>
-              </div>
-              <div className="h-1.5 bg-stone-900 rounded overflow-hidden">
-                <div
-                  className="h-full bg-sky-400 transition-all"
-                  style={{ width: `${Math.min(100, (character.exp / character.nextLevelExp) * 100)}%` }}
-                />
-              </div>
-            </div>
-            <div>
-              <div className="flex justify-between text-emerald-300">
-                <span>Auto Fatigue</span>
-                <span>
-                  {character.fatigue}/{character.maxFatigue}
-                </span>
-              </div>
-              <div className="h-1.5 bg-stone-900 rounded overflow-hidden">
-                <div
-                  className="h-full bg-emerald-400 transition-all"
-                  style={{ width: `${(character.fatigue / character.maxFatigue) * 100}%` }}
-                />
-              </div>
-            </div>
-          </div>
-        </div>
+        <StatPanel
+          character={character}
+          isVip={isVip}
+          onLogout={() => {
+            setStoredToken(null);
+            setToken(null);
+            setCharacter(null);
+          }}
+        />
 
         {/* Center: Day/Night Clock & Current Island */}
         <button
@@ -414,6 +363,7 @@ export function App() {
           {snapshot && (
             <Minimap
               snapshot={snapshot}
+              explored={explored}
               selfCharId={character.id}
               onMove={(x, y) => socketRef.current?.emit('player:move', { x, y })}
             />
@@ -467,8 +417,13 @@ export function App() {
         </div>
       </div>
 
-      {/* === LIVE CHAT (Bottom-Left) === */}
-      <div className="fixed bottom-20 max-xl:bottom-36 left-3 z-20 w-72 hidden md:flex flex-col dst-panel rounded-xl overflow-hidden opacity-90 hover:opacity-100 transition">
+      {/* === LIVE CHAT (starts bottom-left, draggable) === */}
+      <DraggablePanel
+        id="chat"
+        title="แชท"
+        className="fixed z-20 w-72 hidden md:flex flex-col dst-panel rounded-xl overflow-hidden opacity-90 hover:opacity-100 transition-opacity"
+        restingClassName="bottom-20 max-xl:bottom-36 left-3"
+      >
         <div className="h-32 overflow-y-auto p-2.5 space-y-1 text-[11px]">
           {chatMessages.map((m) => (
             <div key={m.id} className="leading-snug break-words">
@@ -506,7 +461,7 @@ export function App() {
             <Send className="w-3.5 h-3.5" />
           </button>
         </form>
-      </div>
+      </DraggablePanel>
 
       {/* === HOTBAR + BOTTOM ACTION BAR === */}
       <div className="pointer-events-none fixed bottom-3 inset-x-0 z-20 flex flex-col items-center gap-2">
@@ -546,6 +501,18 @@ export function App() {
         >
           <Bot className="w-4 h-4" />
           {character.autoFarm.enabled ? 'AUTO: ON' : 'AUTO'}
+        </button>
+
+        <button
+          onClick={toggleRepeatAttack}
+          aria-pressed={repeatAttack}
+          title="สลับการตี: ทีละครั้ง / ต่อเนื่อง"
+          className={`px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap ${
+            repeatAttack ? 'text-amber-300' : ''
+          }`}
+        >
+          {repeatAttack ? <Swords className="w-4 h-4" /> : <Sword className="w-4 h-4 text-stone-300" />}
+          {repeatAttack ? 'ตีต่อเนื่อง' : 'ตีทีละครั้ง'}
         </button>
 
         <button onClick={() => togglePanel('autofarm')} className="px-2.5 py-2 rounded-xl dst-button text-[11px] text-stone-300">

@@ -1,11 +1,12 @@
 import { Server as SocketIOServer } from 'socket.io';
 import { v4 as uuid } from 'uuid';
 import { db } from '../../db/database.js';
-import { ISLANDS } from '../../configs/islands.js';
+import { ISLANDS, clampToLand, randomLandPoint } from '../../configs/islands.js';
 import { ITEMS } from '../../configs/items.js';
 import { MOBS, type MobDef } from '../../configs/mobs.js';
 import { computeDerivedStats, expForNextLevel, getCharacterState, getInventory } from '../auth/authService.js';
 import { addItemToInventory, addSkillExp, useConsumableItem } from '../crafting/craftService.js';
+import { Exploration } from './exploration.js';
 import type {
   AutoFarmConfig,
   CharacterState,
@@ -18,6 +19,7 @@ import type {
   StructureState,
   WorldActionEvent,
   WorldSnapshot,
+  WorldUpdate,
 } from '../../../../shared/src/types.js';
 
 interface InternalResource extends ResourceNodeState {
@@ -40,8 +42,15 @@ interface IslandRuntime {
   roomKey: string;
   islandId: string;
   resources: Map<string, InternalResource>;
+  resourcesChanged: boolean; // since the last broadcast
   mobs: Map<string, InternalMob>;
   structures: Map<string, StructureState>;
+}
+
+interface AttackOrder {
+  targetType: 'resource' | 'mob';
+  targetId: string;
+  repeat: boolean;
 }
 
 interface OnlinePlayer {
@@ -57,6 +66,7 @@ interface OnlinePlayer {
   y: number;
   targetX: number | null;
   targetY: number | null;
+  attackOrder: AttackOrder | null; // the clicked target, until hit once or gone
   hp: number;
   maxHp: number;
   energy: number;
@@ -68,11 +78,16 @@ interface OnlinePlayer {
   autoFarm: AutoFarmConfig;
   autoAnchor: { x: number; y: number }; // where Auto was started; centre of its roaming radius
   lastActionAt: number;
+  torch: boolean; // one is equipped
+  lastTorchTick: number;
+  exploration: Exploration | null; // of the island they are on; loaded on the first tick there
   lastHungerTick: number;
   lastSaveAt: number;
 }
 
 const DAY_CYCLE_MS = 180_000; // 3 minutes per full Day/Dusk/Night cycle for engaging web play
+const SIGHT_BY_DAY = 650; // about half a screen
+const SIGHT_BY_FIRE = 230;
 
 export class WorldManager {
   private io: SocketIOServer;
@@ -101,28 +116,33 @@ export class WorldManager {
   }
 
   private initWildIsland(islandId: string) {
-    const def = ISLANDS[islandId];
     const runtime: IslandRuntime = {
       roomKey: islandId,
       islandId,
       resources: new Map(),
+      resourcesChanged: false,
       mobs: new Map(),
       structures: new Map(),
     };
 
-    const margin = 110;
-    const randPos = () => ({
-      x: margin + Math.random() * (def.width - margin * 2),
-      y: margin + Math.random() * (def.height - margin * 2),
-    });
+    // Keep trees and rocks from growing into each other
+    const randPos = () => {
+      let pos = randomLandPoint(islandId);
+      for (let tries = 0; tries < 12; tries++) {
+        const crowded = Array.from(runtime.resources.values()).some((r) => Math.hypot(r.x - pos.x, r.y - pos.y) < 90);
+        if (!crowded) break;
+        pos = randomLandPoint(islandId);
+      }
+      return pos;
+    };
 
     if (islandId === 'meadow') {
-      this.spawnResourceBatch(runtime, 'tree', 'ต้นสน', 'wood', ['dense', 'light'], 18, 45, 14, randPos);
-      this.spawnResourceBatch(runtime, 'rock', 'หินเหล็กไฟ', 'stone', ['sharp', 'dense'], 14, 55, 16, randPos);
-      this.spawnResourceBatch(runtime, 'berry_bush', 'พุ่มเบอร์รี่', 'berry', ['savory'], 14, 30, 10, randPos);
-      this.spawnResourceBatch(runtime, 'fiber_plant', 'กอหญ้าเส้นใย', 'fiber', ['light', 'bountiful'], 14, 28, 10, randPos);
-      this.spawnMobBatch(runtime, MOBS.dodo_boar, 10, randPos);
-      this.spawnMobBatch(runtime, MOBS.compysaur, 7, randPos);
+      this.spawnResourceBatch(runtime, 'tree', 'ต้นสน', 'wood', ['dense', 'light'], 85, 45, 14, randPos);
+      this.spawnResourceBatch(runtime, 'rock', 'หินเหล็กไฟ', 'stone', ['sharp', 'dense'], 60, 55, 16, randPos);
+      this.spawnResourceBatch(runtime, 'berry_bush', 'พุ่มเบอร์รี่', 'berry', ['savory'], 60, 30, 10, randPos);
+      this.spawnResourceBatch(runtime, 'fiber_plant', 'กอหญ้าเส้นใย', 'fiber', ['light', 'bountiful'], 60, 28, 10, randPos);
+      this.spawnMobBatch(runtime, MOBS.dodo_boar, 40, randPos);
+      this.spawnMobBatch(runtime, MOBS.compysaur, 28, randPos);
 
       // Community spawn campfire
       runtime.structures.set('meadow_camp', {
@@ -134,13 +154,13 @@ export class WorldManager {
         ownerId: 'system',
       });
     } else if (islandId === 'wildwood') {
-      this.spawnResourceBatch(runtime, 'hardwood', 'ไม้เนื้อแข็งโบราณ', 'hardwood', ['dense', 'sturdy'], 16, 85, 28, randPos);
-      this.spawnResourceBatch(runtime, 'iron_ore', 'สายแร่เหล็ก', 'iron_ore', ['sharp', 'dense', 'sturdy'], 14, 95, 34, randPos);
-      this.spawnResourceBatch(runtime, 'berry_bush', 'พุ่มเบอร์รี่', 'berry', ['savory'], 8, 30, 12, randPos);
-      this.spawnResourceBatch(runtime, 'fiber_plant', 'เถาวัลย์เหนียว', 'fiber', ['light', 'bountiful'], 10, 35, 14, randPos);
-      this.spawnMobBatch(runtime, MOBS.compysaur, 6, randPos);
-      this.spawnMobBatch(runtime, MOBS.wildwood_raptor, 10, randPos);
-      this.spawnMobBatch(runtime, MOBS.shadow_stalker, 4, randPos);
+      this.spawnResourceBatch(runtime, 'hardwood', 'ไม้เนื้อแข็งโบราณ', 'hardwood', ['dense', 'sturdy'], 90, 85, 28, randPos);
+      this.spawnResourceBatch(runtime, 'iron_ore', 'สายแร่เหล็ก', 'iron_ore', ['sharp', 'dense', 'sturdy'], 70, 95, 34, randPos);
+      this.spawnResourceBatch(runtime, 'berry_bush', 'พุ่มเบอร์รี่', 'berry', ['savory'], 40, 30, 12, randPos);
+      this.spawnResourceBatch(runtime, 'fiber_plant', 'เถาวัลย์เหนียว', 'fiber', ['light', 'bountiful'], 50, 35, 14, randPos);
+      this.spawnMobBatch(runtime, MOBS.compysaur, 24, randPos);
+      this.spawnMobBatch(runtime, MOBS.wildwood_raptor, 40, randPos);
+      this.spawnMobBatch(runtime, MOBS.shadow_stalker, 18, randPos);
 
       runtime.structures.set('wildwood_camp', {
         id: 'wildwood_camp',
@@ -163,6 +183,7 @@ export class WorldManager {
         roomKey,
         islandId: 'home',
         resources: new Map(),
+        resourcesChanged: false,
         mobs: new Map(),
         structures: new Map(),
       };
@@ -187,6 +208,17 @@ export class WorldManager {
         { x: 1080, y: 280 },
         { x: 1120, y: 740 },
         { x: 300, y: 760 },
+        // Further out, clear of anything built before the island grew
+        { x: -260, y: 180 },
+        { x: -420, y: 620 },
+        { x: -120, y: 980 },
+        { x: 420, y: 1180 },
+        { x: 960, y: 1240 },
+        { x: 1500, y: 1020 },
+        { x: 1760, y: 560 },
+        { x: 1560, y: 60 },
+        { x: 1020, y: -240 },
+        { x: 380, y: -200 },
       ];
       spots.forEach((p, idx) => {
         const id = `home_res_${idx}`;
@@ -284,6 +316,7 @@ export class WorldManager {
       y: char.y,
       targetX: null,
       targetY: null,
+      attackOrder: null,
       hp: char.hp,
       maxHp: char.maxHp,
       energy: char.energy,
@@ -295,6 +328,9 @@ export class WorldManager {
       autoFarm: char.autoFarm,
       autoAnchor: { x: char.x, y: char.y },
       lastActionAt: 0,
+      torch: this.getEquippedTorch(characterId) !== undefined,
+      lastTorchTick: Date.now(),
+      exploration: null,
       lastHungerTick: Date.now(),
       lastSaveAt: Date.now(),
     };
@@ -339,14 +375,16 @@ export class WorldManager {
     p.fatigue = fresh.fatigue;
     p.maxFatigue = fresh.maxFatigue;
     p.autoFarm = fresh.autoFarm;
+    p.torch = this.getEquippedTorch(characterId) !== undefined;
   }
 
   public setMoveTarget(characterId: string, x: number, y: number) {
     const p = this.players.get(characterId);
     if (!p || !Number.isFinite(x) || !Number.isFinite(y)) return;
-    const def = ISLANDS[p.islandId];
-    p.targetX = Math.max(40, Math.min(def.width - 40, x));
-    p.targetY = Math.max(40, Math.min(def.height - 40, y));
+    const land = clampToLand(p.islandId, x, y);
+    p.attackOrder = null;
+    p.targetX = land.x;
+    p.targetY = land.y;
   }
 
   public updateAutoFarm(characterId: string, config: AutoFarmConfig): CharacterState {
@@ -354,6 +392,7 @@ export class WorldManager {
     if (p) {
       if (config.enabled && !p.autoFarm.enabled) {
         p.autoAnchor = { x: p.x, y: p.y };
+        p.attackOrder = null;
       }
       p.autoFarm = config;
     }
@@ -379,6 +418,7 @@ export class WorldManager {
       p.autoAnchor = { x: spawnX, y: spawnY };
       p.targetX = null;
       p.targetY = null;
+      p.attackOrder = null;
       if (targetIslandId === 'home') {
         p.autoFarm.enabled = false;
       }
@@ -406,6 +446,8 @@ export class WorldManager {
     }
 
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('ตำแหน่งที่วางไม่ถูกต้อง');
+    const land = clampToLand('home', x, y);
+    if (land.x !== x || land.y !== y) throw new Error('วางในน้ำไม่ได้ กรุณาเลือกจุดบนพื้นดิน');
 
     const inv = getInventory(characterId);
     const item = inv.find((i) => i.uid === itemUid);
@@ -452,36 +494,39 @@ export class WorldManager {
     };
   }
 
-  public interactTarget(characterId: string, targetType: 'resource' | 'mob', targetId: string) {
+  /** A click on a mob or resource: walk into range, then hit once, or keep hitting until it is gone. */
+  public interactTarget(characterId: string, targetType: 'resource' | 'mob', targetId: string, repeat: boolean) {
     const p = this.players.get(characterId);
     if (!p) return;
-    const runtime = this.islands.get(p.roomKey);
-    if (!runtime) return;
+    // Auto-Farm already keeps hitting by itself, so a click during it is only ever one hit
+    p.attackOrder = { targetType, targetId, repeat: repeat && !p.autoFarm.enabled };
+  }
 
-    const now = Date.now();
-    if (now - p.lastActionAt < 450) return;
-
-    if (targetType === 'resource') {
-      const node = runtime.resources.get(targetId);
-      if (!node || node.depleted) return;
-      const dist = Math.hypot(node.x - p.x, node.y - p.y);
-      if (dist > 110) {
-        p.targetX = node.x;
-        p.targetY = node.y;
-        return;
-      }
-      this.hitResource(p, node, false);
-    } else {
-      const mob = runtime.mobs.get(targetId);
-      if (!mob || mob.dead) return;
-      const dist = Math.hypot(mob.x - p.x, mob.y - p.y);
-      if (dist > 115) {
-        p.targetX = mob.x;
-        p.targetY = mob.y;
-        return;
-      }
-      this.hitMob(p, mob, false);
+  private runAttackOrder(p: OnlinePlayer, order: AttackOrder, runtime: IslandRuntime, dayPhase: DayPhase, now: number) {
+    const mob = order.targetType === 'mob' ? runtime.mobs.get(order.targetId) : undefined;
+    const node = order.targetType === 'resource' ? runtime.resources.get(order.targetId) : undefined;
+    const target = mob ?? node;
+    const gone = mob ? mob.dead || (mob.isNightMob && dayPhase !== 'night') : !node || node.depleted;
+    if (!target || gone) {
+      p.attackOrder = null;
+      p.targetX = null;
+      p.targetY = null;
+      return;
     }
+
+    if (Math.hypot(target.x - p.x, target.y - p.y) > (mob ? 115 : 110)) {
+      p.targetX = target.x;
+      p.targetY = target.y;
+      return;
+    }
+
+    p.targetX = null;
+    p.targetY = null;
+    // Clicking fast stays quicker than letting one click repeat
+    if (now - p.lastActionAt < (order.repeat ? 700 : 450)) return;
+    if (!order.repeat) p.attackOrder = null;
+    if (mob) this.hitMob(p, mob, false);
+    else if (node) this.hitResource(p, node, false);
   }
 
   private hitResource(p: OnlinePlayer, node: InternalResource, isAuto: boolean) {
@@ -492,6 +537,8 @@ export class WorldManager {
     const { gatherPower } = computeDerivedStats(p.level, inv);
     const dmg = Math.max(8, gatherPower + Math.floor(Math.random() * 6));
     node.hp -= dmg;
+    const runtime = this.islands.get(p.roomKey);
+    if (runtime) runtime.resourcesChanged = true;
 
     this.degradeEquipment(p.characterId, 'tool');
     this.emitAction(p.roomKey, {
@@ -625,6 +672,7 @@ export class WorldManager {
         p.y = 520;
         p.targetX = null;
         p.targetY = null;
+        p.attackOrder = null;
         p.autoFarm.enabled = false;
         this.emitFloatingText(p.socketId, p.x, p.y - 55, 'หมดสติ! ถูกส่งกลับค่าย', '#f87171');
       }
@@ -645,6 +693,50 @@ export class WorldManager {
     db.prepare(
       'UPDATE inventory_items SET durability = MAX(0, durability - 1) WHERE character_id = ? AND equipped_slot = ? AND durability IS NOT NULL'
     ).run(characterId, slot);
+  }
+
+  /** Opens the map round the player: as far as they can see by day, only as far as firelight by night. */
+  private explore(p: OnlinePlayer, runtime: IslandRuntime, dayPhase: DayPhase) {
+    const arrived = p.exploration?.islandId !== p.islandId;
+    const map = arrived ? new Exploration(p.characterId, p.islandId) : p.exploration!;
+    p.exploration = map;
+
+    let sight = SIGHT_BY_DAY;
+    if (dayPhase === 'night') {
+      const byFire = Array.from(runtime.structures.values()).some(
+        (s) => (s.type === 'campfire' || s.type === 'torch_post') && Math.hypot(s.x - p.x, s.y - p.y) < SIGHT_BY_FIRE
+      );
+      sight = p.torch || byFire ? SIGHT_BY_FIRE : 0;
+    }
+    const opened = sight > 0 && map.reveal(p.x, p.y, sight);
+    if (opened) map.save();
+    if (opened || arrived) this.io.to(p.socketId).emit('world:explored', map.toEvent());
+  }
+
+  private getEquippedTorch(characterId: string): { uid: string; durability: number } | undefined {
+    return db
+      .prepare("SELECT uid, durability FROM inventory_items WHERE character_id = ? AND equipped_slot = 'light'")
+      .get(characterId) as { uid: string; durability: number } | undefined;
+  }
+
+  /** A torch loses one durability per second of night, and is gone when it reaches zero. */
+  private burnTorch(p: OnlinePlayer) {
+    const torch = this.getEquippedTorch(p.characterId);
+    if (!torch) {
+      p.torch = false;
+      return;
+    }
+    const left = torch.durability - 1;
+    if (left <= 0) {
+      db.prepare('DELETE FROM inventory_items WHERE uid = ?').run(torch.uid);
+      p.torch = false;
+      this.emitFloatingText(p.socketId, p.x, p.y - 60, 'คบเพลิงไหม้หมดแล้ว!', '#f87171');
+    } else {
+      db.prepare('UPDATE inventory_items SET durability = ? WHERE uid = ?').run(left, torch.uid);
+      if (left === 15) this.emitFloatingText(p.socketId, p.x, p.y - 60, 'คบเพลิงใกล้หมด!', '#fb923c');
+    }
+    // The bar in the bag and hotbar does not need every second
+    if (left <= 0 || left % 5 === 0) this.pushPlayerUpdate(p);
   }
 
   private grantPlayerExpAndShells(p: OnlinePlayer, expGain: number, shellsGain: number) {
@@ -719,6 +811,7 @@ export class WorldManager {
           hp: p.hp,
           maxHp: p.maxHp,
           skin: p.skin,
+          torch: p.torch,
           autoFarming: p.autoFarm.enabled,
         });
       }
@@ -780,6 +873,7 @@ export class WorldManager {
         if (r.depleted && now >= r.respawnAt) {
           r.depleted = false;
           r.hp = r.maxHp;
+          runtime.resourcesChanged = true;
         }
       }
       for (const m of runtime.mobs.values()) {
@@ -792,8 +886,13 @@ export class WorldManager {
           m.wanderY = null;
         } else if (!m.dead && !m.targetPlayerId) {
           if (m.wanderX === null && this.tickCounter % 65 === 0 && Math.random() < 0.45) {
-            m.wanderX = m.homeX + (Math.random() - 0.5) * 140;
-            m.wanderY = m.homeY + (Math.random() - 0.5) * 110;
+            const spot = clampToLand(
+              runtime.islandId,
+              m.homeX + (Math.random() - 0.5) * 140,
+              m.homeY + (Math.random() - 0.5) * 110
+            );
+            m.wanderX = spot.x;
+            m.wanderY = spot.y;
           }
           if (m.wanderX !== null && m.wanderY !== null) {
             const dx = m.wanderX - m.x;
@@ -834,8 +933,15 @@ export class WorldManager {
         }
       }
 
-      // Server-side Auto-Farm AI
-      if (p.autoFarm.enabled && p.islandId !== 'home') {
+      if (now - p.lastTorchTick >= 1000) {
+        p.lastTorchTick = now;
+        if (p.torch && dayPhase === 'night') this.burnTorch(p);
+      }
+
+      // A clicked target comes before Auto-Farm's own choice
+      if (p.attackOrder) {
+        this.runAttackOrder(p, p.attackOrder, runtime, dayPhase, now);
+      } else if (p.autoFarm.enabled && p.islandId !== 'home') {
         if (p.fatigue <= 0) {
           p.autoFarm.enabled = false;
           this.emitFloatingText(p.socketId, p.x, p.y - 50, 'Fatigue หมด! หยุด Auto-Farm', '#fb923c');
@@ -857,10 +963,14 @@ export class WorldManager {
           p.targetX = null;
           p.targetY = null;
         } else {
-          p.x += (dx / dist) * speed;
-          p.y += (dy / dist) * speed;
+          // Follow the shore where the straight line would cross a bay
+          const step = clampToLand(p.islandId, p.x + (dx / dist) * speed, p.y + (dy / dist) * speed);
+          p.x = step.x;
+          p.y = step.y;
         }
       }
+
+      if (this.tickCounter % 5 === 0) this.explore(p, runtime, dayPhase);
 
       // Periodic DB save
       if (now - p.lastSaveAt >= 10_000) {
@@ -873,7 +983,11 @@ export class WorldManager {
     for (const runtime of this.islands.values()) {
       const hasPlayers = Array.from(this.players.values()).some((p) => p.roomKey === runtime.roomKey);
       if (hasPlayers) {
-        this.io.to(runtime.roomKey).emit('world:snapshot', this.buildSnapshot(runtime));
+        const { island, resources, ...live } = this.buildSnapshot(runtime);
+        const update: WorldUpdate = { ...live, islandId: island.id };
+        if (runtime.resourcesChanged) update.resources = resources;
+        runtime.resourcesChanged = false;
+        this.io.to(runtime.roomKey).emit('world:update', update);
       }
     }
   }

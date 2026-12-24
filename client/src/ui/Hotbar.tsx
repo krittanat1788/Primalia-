@@ -10,7 +10,7 @@ export interface HotbarSlot {
 }
 export type HotbarSlots = (HotbarSlot | null)[];
 
-const EQUIP = ['weapon', 'tool', 'armor'];
+const EQUIP = ['weapon', 'tool', 'armor', 'light'];
 const FILL_ORDER = [...EQUIP, 'consumable', 'food', 'structure'];
 
 export const isHotbarItem = (def: ItemDef) => FILL_ORDER.includes(def.category);

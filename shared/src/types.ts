@@ -1,5 +1,5 @@
 export type Rarity = 'common' | 'uncommon' | 'rare' | 'epic';
-export type ItemCategory = 'resource' | 'weapon' | 'tool' | 'armor' | 'food' | 'consumable' | 'structure' | 'cosmetic';
+export type ItemCategory = 'resource' | 'weapon' | 'tool' | 'armor' | 'light' | 'food' | 'consumable' | 'structure' | 'cosmetic';
 export type SkillTree = 'gather' | 'combat' | 'craft';
 export type IslandType = 'home' | 'wild';
 export type DayPhase = 'day' | 'dusk' | 'night';
@@ -54,7 +54,7 @@ export interface InventoryItem {
   maxRepair: number;
   traits: ItemTrait[];
   isBound: boolean;
-  equippedSlot?: 'weapon' | 'tool' | 'armor' | null;
+  equippedSlot?: 'weapon' | 'tool' | 'armor' | 'light' | null;
 }
 
 export interface RecipeIngredient {
@@ -172,6 +172,7 @@ export interface OtherPlayerState {
   hp: number;
   maxHp: number;
   skin: string;
+  torch: boolean; // carrying a torch; it is lit from dusk to dawn
   autoFarming: boolean;
 }
 
@@ -183,8 +184,12 @@ export interface IslandDef {
   biome: 'meadow' | 'wildwood' | 'home';
   minLevel: number;
   maxLevel: number;
+  // Bounds of the island and the sea round it, in world pixels; left/top can be negative
+  left: number;
+  top: number;
   width: number;
   height: number;
+  coast: number[]; // shoreline polygon as x0, y0, x1, y1, ...
   description: string;
 }
 
@@ -197,6 +202,21 @@ export interface WorldSnapshot {
   resources: ResourceNodeState[];
   mobs: MobState[];
   structures: StructureState[];
+}
+
+/** The 20 Hz broadcast: the island never changes, and resources come only when one of them did. */
+export interface WorldUpdate extends Omit<WorldSnapshot, 'island' | 'resources'> {
+  islandId: string;
+  resources?: ResourceNodeState[];
+}
+
+/** What a character has seen of one island: a square grid of cells, one bit each. */
+export interface ExploredMap {
+  islandId: string;
+  origin: number; // world x and y of the grid's corner
+  cell: number; // world pixels per cell
+  size: number; // cells per side
+  bits: string; // base64, row by row, lowest bit first
 }
 
 export interface FloatingTextEvent {
