@@ -103,9 +103,14 @@ interface OnlinePlayer {
 
 const DAY_CYCLE_MS = 180_000; // 3 minutes per full Day/Dusk/Night cycle for engaging web play
 const NIGHT_AT = 0.72; // of the cycle
-const WALK_SPEED = 11; // pixels per 50 ms tick = 220px/s
+const WALK_SPEED = 220; // pixels per second
+const MOB_SPEED = 64;
+const TICK_MS = 50; // asked for; Windows timers make it about 62, so movement goes by the time that really passed
 const SIGHT_BY_DAY = 650; // about half a screen
 const SIGHT_BY_FIRE = 230;
+
+// Whole pixels would make a slow walk uneven
+const tenth = (n: number) => Math.round(n * 10) / 10;
 
 export class WorldManager {
   private io: SocketIOServer;
@@ -115,6 +120,7 @@ export class WorldManager {
   private startTime = Date.now();
   private tickHandle: NodeJS.Timeout | null = null;
   private tickCounter = 0;
+  private lastTickAt = Date.now();
 
   constructor(io: SocketIOServer) {
     this.io = io;
@@ -857,8 +863,8 @@ export class WorldManager {
           id: p.characterId,
           name: p.name,
           level: p.level,
-          x: Math.round(p.x),
-          y: Math.round(p.y),
+          x: tenth(p.x),
+          y: tenth(p.y),
           hp: p.hp,
           maxHp: p.maxHp,
           skin: p.skin,
@@ -875,8 +881,8 @@ export class WorldManager {
         id: m.id,
         defId: m.defId,
         nameTh: m.nameTh,
-        x: Math.round(m.x),
-        y: Math.round(m.y),
+        x: tenth(m.x),
+        y: tenth(m.y),
         hp: m.hp,
         maxHp: m.maxHp,
         level: m.level,
@@ -899,6 +905,7 @@ export class WorldManager {
 
     return {
       island: ISLANDS[runtime.islandId],
+      time: this.lastTickAt,
       dayTime,
       dayPhase,
       dayCount,
@@ -910,11 +917,13 @@ export class WorldManager {
   }
 
   private startLoop() {
-    this.tickHandle = setInterval(() => this.tick(), 50);
+    this.tickHandle = setInterval(() => this.tick(), TICK_MS);
   }
 
   private tick() {
     const now = Date.now();
+    const seconds = Math.min(250, Math.max(0, now - this.lastTickAt)) / 1000;
+    this.lastTickAt = now;
     this.tickCounter++;
     const { dayPhase } = this.getDayState();
 
@@ -947,7 +956,7 @@ export class WorldManager {
             const dx = m.wanderX - m.x;
             const dy = m.wanderY - m.y;
             const dist = Math.hypot(dx, dy);
-            const mobSpeed = 3.2; // smooth 64px/s wander
+            const mobSpeed = MOB_SPEED * seconds;
             if (dist <= mobSpeed) {
               m.x = m.wanderX;
               m.y = m.wanderY;
@@ -1009,7 +1018,7 @@ export class WorldManager {
         }
       }
 
-      this.walk(p);
+      this.walk(p, WALK_SPEED * seconds);
 
       if (this.tickCounter % 5 === 0) this.explore(p, runtime, dayPhase);
 
@@ -1020,7 +1029,7 @@ export class WorldManager {
       }
     }
 
-    // 3. Broadcast snapshots at 20 Hz (every 50ms) for silky-smooth movement
+    // 3. Broadcast where everyone is; clients draw the way in between
     for (const runtime of this.islands.values()) {
       const hasPlayers = Array.from(this.players.values()).some((p) => p.roomKey === runtime.roomKey);
       if (hasPlayers) {
@@ -1033,8 +1042,8 @@ export class WorldManager {
     }
   }
 
-  /** One tick of walking towards the target, round rivers and hills. */
-  private walk(p: OnlinePlayer) {
+  /** Walks this many pixels towards the target, round rivers and hills. */
+  private walk(p: OnlinePlayer, stride: number) {
     if (p.targetX === null || p.targetY === null) {
       p.route = null;
       return;
@@ -1052,8 +1061,8 @@ export class WorldManager {
     };
 
     if (p.direct) {
-      const near = Math.hypot(target.x - p.x, target.y - p.y) <= WALK_SPEED;
-      const step = near && nav.isWalkable(target.x, target.y) ? target : nav.slide(p, target, WALK_SPEED);
+      const near = Math.hypot(target.x - p.x, target.y - p.y) <= stride;
+      const step = near && nav.isWalkable(target.x, target.y) ? target : nav.slide(p, target, stride);
       if (near || (step.x === p.x && step.y === p.y)) stop();
       moveTo(step);
       return;
@@ -1068,7 +1077,7 @@ export class WorldManager {
       }
       p.route = { goal: target, corners };
     }
-    let left = WALK_SPEED;
+    let left = stride;
     const { corners } = p.route;
     while (corners.length > 0) {
       const dist = Math.hypot(corners[0].x - p.x, corners[0].y - p.y);
@@ -1117,7 +1126,7 @@ export class WorldManager {
   private canStayOut(p: OnlinePlayer): boolean {
     const { dayTime } = this.getDayState();
     const msToNight = Math.max(0, NIGHT_AT - dayTime) * DAY_CYCLE_MS;
-    const msNeeded = (LAND[p.islandId].distanceToCamp(p) / WALK_SPEED) * 50 + 3000;
+    const msNeeded = (LAND[p.islandId].distanceToCamp(p) / WALK_SPEED) * 1000 + 3000;
     if (msToNight > msNeeded) return true;
 
     if (!p.torch) this.lightSpareTorch(p);

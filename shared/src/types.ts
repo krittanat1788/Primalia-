@@ -220,6 +220,7 @@ export interface IslandDef {
 
 export interface WorldSnapshot {
   island: IslandDef;
+  time: number; // server clock in ms when everyone stood here
   dayTime: number; // 0..1 (0-0.6 day, 0.6-0.75 dusk, 0.75-1.0 night)
   dayPhase: DayPhase;
   dayCount: number;

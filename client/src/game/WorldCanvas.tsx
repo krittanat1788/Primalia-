@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import * as PIXI from 'pixi.js';
 import type { FloatingTextEvent, ResourceNodeState, WorldActionEvent, WorldSnapshot } from '../../../shared/src/types';
 import {
@@ -14,9 +14,12 @@ import {
 import { RiggedCutout } from './cutoutRig';
 import { getDarkness, getLights, isVisible, paintDarkness } from './nightLight';
 import { drawHills, drawIsland, SEA_COLOR } from './islandGround';
+import { GroundTiles } from './groundTiles';
+import { Motion } from './motion';
 
 const TURN_SECONDS = 0.2;
 const FREE_HAND = { u: 0.31, v: 0.76 }; // same spot in all three player drawings
+const MOVING_SPEED = 20; // pixels per second; anything slower stands still
 const DARK_SCALE = 0.25; // the darkness is all soft gradients, so a small canvas is enough
 
 const RESOURCE_CURSORS: Record<ResourceNodeState['type'], string> = {
@@ -78,10 +81,15 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   const callbacksRef = useRef({ onMove, onInteract, onBuildAt });
   const floatingQueueRef = useRef<FloatingTextEvent[]>([]);
   const actionQueueRef = useRef<WorldActionEvent[]>([]);
+  const motionRef = useRef(new Motion());
 
   snapshotRef.current = snapshot;
   buildUidRef.current = buildItemUid;
   callbacksRef.current = { onMove, onInteract, onBuildAt };
+
+  useLayoutEffect(() => {
+    if (snapshot) motionRef.current.add(snapshot, performance.now());
+  }, [snapshot]);
 
   useEffect(() => {
     if (floatingEvents.length > 0) {
@@ -169,6 +177,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
       const worldLayer = new PIXI.Container();
       const groundContainer = new PIXI.Container();
+      let ground: GroundTiles | null = null;
+      app.canvas.addEventListener('webglcontextrestored', () => ground?.clear());
       const entitiesLayer = new PIXI.Container();
       entitiesLayer.sortableChildren = true;
       const fxLayer = new PIXI.Container();
@@ -276,9 +286,11 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
       let hills: PIXI.Container[] = [];
       const drawGround = (snap: WorldSnapshot) => {
-        for (const old of [...groundContainer.removeChildren(), ...hills]) old.destroy({ children: true });
+        for (const old of hills) old.destroy({ children: true });
+        ground?.destroy();
         const groundTex = getGroundTexture(snap.island.biome);
-        groundContainer.addChild(drawIsland(snap.island, groundTex));
+        ground = new GroundTiles(app.renderer, drawIsland(snap.island, groundTex));
+        groundContainer.addChild(ground);
         hills = drawHills(snap.island, groundTex);
         if (hills.length > 0) entitiesLayer.addChild(...hills);
       };
@@ -289,6 +301,15 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         const y = c.y + worldLayer.y;
         c.visible = x > -120 && y > -40 && x < app.screen.width + 120 && y < app.screen.height + 180;
         return c.visible;
+      };
+
+      const moveTo = (c: PIXI.Container, anim: EntityAnimState, place: { x: number; y: number }, stillStep: number) => {
+        const dx = place.x - c.x;
+        const dy = place.y - c.y;
+        if (Math.abs(dx) > stillStep) anim.facing = dx >= 0 ? 1 : -1;
+        c.position.copyFrom(place);
+        c.zIndex = c.y;
+        return { dx, dy, isMoving: Math.hypot(dx, dy) > stillStep };
       };
 
       const applyCutoutAnimation = (
@@ -375,7 +396,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         const dtSec = Math.min(0.05, ticker.deltaMS / 1000);
         const now = performance.now();
         const t = now * 0.001;
-        const posLerp = 1 - Math.exp(-15 * dtSec);
+        // The time this frame was due; the code itself may start a little late
+        const placeOf = motionRef.current.at(ticker.lastTime + ticker.elapsedMS);
+        const stillStep = (MOVING_SPEED * ticker.deltaMS) / 1000;
 
         if (renderedIslandId !== snap.island.id) {
           renderedIslandId = snap.island.id;
@@ -537,24 +560,12 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             c.addChild(nameTxt, hpBg);
             entitiesLayer.addChild(c);
             entityContainers.set(key, c);
-            c.x = m.x;
-            c.y = m.y;
+            c.position.copyFrom(placeOf(m));
             anim.initialized = true;
           }
 
-          const dx = m.x - c.x;
-          const dy = m.y - c.y;
-          const moveDist = Math.hypot(dx, dy);
-          const isMoving = moveDist > 1.2;
-          if (Math.abs(dx) > 1.5) {
-            anim.facing = dx >= 0 ? 1 : -1;
-          }
-
-          c.x += dx * posLerp;
-          c.y += dy * posLerp;
-          c.zIndex = c.y;
-
-          applyCutoutAnimation(c, anim, isMoving, dx * posLerp, dy * posLerp, dtSec, t, 3, 9);
+          const { dx, dy, isMoving } = moveTo(c, anim, placeOf(m), stillStep);
+          applyCutoutAnimation(c, anim, isMoving, dx, dy, dtSec, t, 3, 9);
 
           const hpBar = c.getChildByName('hpBar') as PIXI.Graphics;
           if (hpBar) {
@@ -595,24 +606,12 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             c.addChild(nameTxt);
             entitiesLayer.addChild(c);
             entityContainers.set(key, c);
-            c.x = p.x;
-            c.y = p.y;
+            c.position.copyFrom(placeOf(p));
             anim.initialized = true;
           }
 
-          const dx = p.x - c.x;
-          const dy = p.y - c.y;
-          const moveDist = Math.hypot(dx, dy);
-          const isMoving = moveDist > 1.5;
-          if (Math.abs(dx) > 1.5) {
-            anim.facing = dx >= 0 ? 1 : -1;
-          }
-
-          c.x += dx * posLerp;
-          c.y += dy * posLerp;
-          c.zIndex = c.y;
-
-          applyCutoutAnimation(c, anim, isMoving, dx * posLerp, dy * posLerp, dtSec, t, 5, 16);
+          const { dx, dy, isMoving } = moveTo(c, anim, placeOf(p), stillStep);
+          applyCutoutAnimation(c, anim, isMoving, dx, dy, dtSec, t, 5, 16);
 
           let torch = c.getChildByName('torch') as PIXI.Container | null;
           if (torch && !p.torch) {
@@ -658,7 +657,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
         // Smooth camera follow self's interpolated visual position (eliminates camera jitter!)
         if (selfContainer) {
-          if (!camInitialized) {
+          // Sent back to camp or the like: be there at once rather than sweep across the island
+          const far = Math.hypot(selfContainer.x - camX, selfContainer.y - camY) > app.screen.width / 2;
+          if (!camInitialized || far) {
             camX = selfContainer.x;
             camY = selfContainer.y;
             camInitialized = true;
@@ -668,8 +669,10 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             camY += (selfContainer.y - camY) * camLerp;
           }
         }
-        worldLayer.x = Math.round(app.screen.width / 2 - camX);
-        worldLayer.y = Math.round(app.screen.height / 2 - camY);
+        const { resolution } = app.renderer;
+        worldLayer.x = Math.round((app.screen.width / 2 - camX) * resolution) / resolution;
+        worldLayer.y = Math.round((app.screen.height / 2 - camY) * resolution) / resolution;
+        ground?.show(-worldLayer.x, -worldLayer.y, app.screen.width, app.screen.height);
         updateCursor(snap);
 
         // Update particles
