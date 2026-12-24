@@ -66,6 +66,7 @@ interface OnlinePlayer {
   fatigue: number;
   maxFatigue: number;
   autoFarm: AutoFarmConfig;
+  autoAnchor: { x: number; y: number }; // where Auto was started; centre of its roaming radius
   lastActionAt: number;
   lastHungerTick: number;
   lastSaveAt: number;
@@ -292,6 +293,7 @@ export class WorldManager {
       fatigue: char.fatigue,
       maxFatigue: char.maxFatigue,
       autoFarm: char.autoFarm,
+      autoAnchor: { x: char.x, y: char.y },
       lastActionAt: 0,
       lastHungerTick: Date.now(),
       lastSaveAt: Date.now(),
@@ -345,6 +347,9 @@ export class WorldManager {
   public updateAutoFarm(characterId: string, config: AutoFarmConfig): CharacterState {
     const p = this.players.get(characterId);
     if (p) {
+      if (config.enabled && !p.autoFarm.enabled) {
+        p.autoAnchor = { x: p.x, y: p.y };
+      }
       p.autoFarm = config;
     }
     db.prepare('UPDATE characters SET autofarm_json = ? WHERE id = ?').run(JSON.stringify(config), characterId);
@@ -366,6 +371,7 @@ export class WorldManager {
       p.islandId = targetIslandId;
       p.x = spawnX;
       p.y = spawnY;
+      p.autoAnchor = { x: spawnX, y: spawnY };
       p.targetX = null;
       p.targetY = null;
       if (targetIslandId === 'home') {
@@ -515,6 +521,7 @@ export class WorldManager {
         this.emitFloatingText(p.socketId, node.x, node.y - 46, `+${qty} ${itemName}${traitSuffix}`, '#86efac');
       } else {
         this.emitFloatingText(p.socketId, p.x, p.y - 50, 'กระเป๋าเต็ม!', '#f87171');
+        if (isAuto) this.stopAutoIfBagFull(p);
       }
 
       addSkillExp(p.characterId, 'gather', node.expReward);
@@ -562,6 +569,7 @@ export class WorldManager {
         this.grantPlayerExpAndShells(p, expBonus, shells);
         addSkillExp(p.characterId, 'combat', mobDef.expReward);
 
+        let bagFull = false;
         for (const drop of mobDef.drops) {
           if (Math.random() <= drop.chance) {
             const qty = drop.minQty + Math.floor(Math.random() * (drop.maxQty - drop.minQty + 1));
@@ -570,8 +578,12 @@ export class WorldManager {
               const traitId = drop.traitPool[Math.floor(Math.random() * drop.traitPool.length)];
               traits.push({ traitId, tier: mobDef.level >= 12 ? 2 : 1 });
             }
-            addItemToInventory(p.characterId, drop.itemId, qty, traits, false);
+            if (!addItemToInventory(p.characterId, drop.itemId, qty, traits, false)) bagFull = true;
           }
+        }
+        if (bagFull) {
+          this.emitFloatingText(p.socketId, p.x, p.y - 50, 'กระเป๋าเต็ม!', '#f87171');
+          if (isAuto) this.stopAutoIfBagFull(p);
         }
 
         this.emitFloatingText(p.socketId, mob.x, mob.y - 54, `+${expBonus} EXP  +${shells} Shells`, '#fde047');
@@ -611,6 +623,14 @@ export class WorldManager {
       }
       this.pushPlayerUpdate(p);
     }
+  }
+
+  private stopAutoIfBagFull(p: OnlinePlayer) {
+    if (!p.autoFarm.stopWhenBagFull) return;
+    p.autoFarm.enabled = false;
+    p.targetX = null;
+    p.targetY = null;
+    this.emitFloatingText(p.socketId, p.x, p.y - 70, 'หยุด Auto-Farm', '#fb923c');
   }
 
   private degradeEquipment(characterId: string, slot: 'weapon' | 'tool' | 'armor') {
@@ -856,9 +876,13 @@ export class WorldManager {
     const hpPct = (p.hp / p.maxHp) * 100;
     const hungerPct = (p.hunger / p.maxHunger) * 100;
 
-    if (hpPct <= p.autoFarm.autoHealThreshold) {
+    const { autoHealThreshold, autoEatThreshold } = p.autoFarm;
+    if (autoHealThreshold > 0 && hpPct <= autoHealThreshold) {
       const inv = getInventory(p.characterId);
-      const salve = inv.find((i) => ITEMS[i.itemId]?.category === 'consumable' || ITEMS[i.itemId]?.baseStats?.healHp);
+      // Medicine first; food that heals only when there is none
+      const salve =
+        inv.find((i) => ITEMS[i.itemId]?.category === 'consumable') ??
+        inv.find((i) => ITEMS[i.itemId]?.category === 'food' && ITEMS[i.itemId]?.baseStats?.healHp);
       if (salve) {
         try {
           useConsumableItem(p.characterId, salve.uid);
@@ -869,7 +893,7 @@ export class WorldManager {
           // ignore
         }
       }
-    } else if (hungerPct <= p.autoFarm.autoEatThreshold) {
+    } else if (autoEatThreshold > 0 && hungerPct <= autoEatThreshold) {
       const inv = getInventory(p.characterId);
       const food = inv.find((i) => ITEMS[i.itemId]?.category === 'food');
       if (food) {
@@ -884,35 +908,44 @@ export class WorldManager {
       }
     }
 
-    // Find nearest valid target
-    let bestDist = Infinity;
+    // Nearest target among the chosen types, inside the roaming radius
+    const { mode, skipTargets = [], priority = 'nearest', radius = 0 } = p.autoFarm;
+    const wanted = (type: string, x: number, y: number) =>
+      !skipTargets.includes(type) &&
+      (radius === 0 || Math.hypot(x - p.autoAnchor.x, y - p.autoAnchor.y) <= radius);
+
     let bestMob: InternalMob | null = null;
-    let bestRes: InternalResource | null = null;
-
-    if (p.autoFarm.mode === 'mobs' || p.autoFarm.mode === 'both') {
+    let mobDist = Infinity;
+    if (mode !== 'resources') {
       for (const m of runtime.mobs.values()) {
-        if (m.dead) continue;
-        if (m.isNightMob && dayPhase !== 'night') continue;
+        if (m.dead || (m.isNightMob && dayPhase !== 'night') || !wanted(m.defId, m.x, m.y)) continue;
         const d = Math.hypot(m.x - p.x, m.y - p.y);
-        if (d < bestDist) {
-          bestDist = d;
+        if (d < mobDist) {
+          mobDist = d;
           bestMob = m;
-          bestRes = null;
         }
       }
     }
 
-    if (p.autoFarm.mode === 'resources' || p.autoFarm.mode === 'both') {
+    let bestRes: InternalResource | null = null;
+    let resDist = Infinity;
+    if (mode !== 'mobs') {
       for (const r of runtime.resources.values()) {
-        if (r.depleted) continue;
+        if (r.depleted || !wanted(r.type, r.x, r.y)) continue;
         const d = Math.hypot(r.x - p.x, r.y - p.y);
-        if (d < bestDist) {
-          bestDist = d;
+        if (d < resDist) {
+          resDist = d;
           bestRes = r;
-          bestMob = null;
         }
       }
     }
+
+    if (bestMob && bestRes) {
+      const mobFirst = priority === 'nearest' ? mobDist <= resDist : priority === 'mobs';
+      if (mobFirst) bestRes = null;
+      else bestMob = null;
+    }
+    const bestDist = bestMob ? mobDist : resDist;
 
     if (bestMob) {
       if (bestDist > 85) {
@@ -932,6 +965,10 @@ export class WorldManager {
         p.targetY = null;
         this.hitResource(p, bestRes, true);
       }
+    } else if (radius > 0 && Math.hypot(p.autoAnchor.x - p.x, p.autoAnchor.y - p.y) > 60) {
+      // Nothing to do right now: wait at the starting point
+      p.targetX = p.autoAnchor.x;
+      p.targetY = p.autoAnchor.y;
     }
   }
 }

@@ -9,6 +9,9 @@ import {
   getGroundTexture,
   preloadGameSprites,
 } from './dstSprites';
+import { RiggedCutout } from './cutoutRig';
+
+const TURN_SECONDS = 0.2;
 
 interface WorldCanvasProps {
   snapshot: WorldSnapshot | null;
@@ -23,7 +26,10 @@ interface WorldCanvasProps {
 
 interface EntityAnimState {
   facing: number; // 1 = right, -1 = left
-  facingVisual: number; // smoothly interpolated for 2.5D paper-card flip
+  headTurn: number; // 0 = right, 1 = left; the head leads a turn
+  feetTurn: number; // same range, trails behind headTurn
+  move: number; // 0 = idle .. 1 = walking
+  depth: number; // 0 = sideways .. 1 = straight up/down
   walkPhase: number;
   lungeTimer: number; // 0..1
   lungeDirX: number;
@@ -98,7 +104,10 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       if (!st) {
         st = {
           facing: 1,
-          facingVisual: 1,
+          headTurn: 0,
+          feetTurn: 0,
+          move: 0,
+          depth: 0,
           walkPhase: Math.random() * Math.PI * 2,
           lungeTimer: 0,
           lungeDirX: 0,
@@ -249,38 +258,41 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         c: PIXI.Container,
         anim: EntityAnimState,
         isMoving: boolean,
+        stepX: number,
+        stepY: number,
         dtSec: number,
         t: number,
-        hopHeight = 9
+        hopHeight: number,
+        strideLength: number
       ) => {
-        const visual = c.getChildByName('visual') as PIXI.Sprite | null;
+        const visual = c.getChildByName('visual') as RiggedCutout | null;
         if (!visual) return;
         const baseScale: number = (visual as any).baseScale || 1;
 
-        // Smooth 2.5D paper-card horizontal flip
-        anim.facingVisual += (anim.facing - anim.facingVisual) * Math.min(1, dtSec * 18);
-        const flipX = Math.abs(anim.facingVisual) < 0.15 ? (anim.facing >= 0 ? 0.15 : -0.15) : anim.facingVisual;
+        // Turn: head swings round at a steady rate, feet chase it
+        const targetTurn = anim.facing >= 0 ? 0 : 1;
+        const turnStep = dtSec / TURN_SECONDS;
+        anim.headTurn += Math.max(-turnStep, Math.min(turnStep, targetTurn - anim.headTurn));
+        anim.feetTurn += (anim.headTurn - anim.feetTurn) * (1 - Math.exp(-20 * dtSec));
+
+        // Ease between idle and walking so starts and stops don't pop
+        const ease = 1 - Math.exp(-12 * dtSec);
+        const travelled = Math.hypot(stepX, stepY);
+        anim.move += ((isMoving ? 1 : 0) - anim.move) * ease;
+        const depthTarget = isMoving && travelled > 0 ? Math.abs(stepY) / travelled : 0;
+        anim.depth += (depthTarget * depthTarget - anim.depth) * ease;
+        // Steps follow the distance covered, so feet don't slide
+        anim.walkPhase += travelled / strideLength;
+
+        const hop = Math.abs(Math.cos(anim.walkPhase)) * anim.move;
+        const breath = Math.sin(t * 2.4 + c.x * 0.05) * (1 - anim.move);
+        const facingNow = Math.cos(anim.headTurn * Math.PI);
 
         let offsetX = 0;
-        let offsetY = 4;
-        let rot = 0;
-        let sx = 1;
-        let sy = 1;
-
-        if (isMoving) {
-          anim.walkPhase += dtSec * 14;
-          const hop = Math.abs(Math.sin(anim.walkPhase));
-          offsetY -= hop * hopHeight;
-          rot = Math.sin(anim.walkPhase) * 0.11;
-          // Subtle squash on landing, stretch at peak of hop
-          sy = 0.95 + hop * 0.1;
-          sx = 1.04 - hop * 0.07;
-        } else {
-          // Gentle idle breathing
-          const breath = Math.sin(t * 2.4 + c.x * 0.05);
-          sy = 1 + breath * 0.028;
-          sx = 1 - breath * 0.018;
-        }
+        let offsetY = 4 - hop * hopHeight;
+        let rot = anim.move * (facingNow * 0.05 * (1 - anim.depth) + Math.sin(anim.walkPhase) * 0.03);
+        let sx = 1 - breath * 0.018 - hop * 0.02;
+        let sy = 1 + breath * 0.028 + hop * 0.03;
 
         // Attack / Gather lunge animation
         if (anim.lungeTimer > 0) {
@@ -308,7 +320,15 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         visual.x = offsetX;
         visual.y = offsetY;
         visual.rotation = rot;
-        visual.scale.set(baseScale * sx * flipX, baseScale * sy);
+        visual.scale.set(baseScale * sx, baseScale * sy);
+        visual.pose({
+          headTurn: anim.headTurn,
+          feetTurn: anim.feetTurn,
+          walkPhase: anim.walkPhase,
+          move: anim.move,
+          depth: anim.depth,
+          time: t,
+        });
       };
 
       app.ticker.add((ticker) => {
@@ -496,7 +516,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
           c.y += dy * posLerp;
           c.zIndex = c.y;
 
-          applyCutoutAnimation(c, anim, isMoving, dtSec, t, 7);
+          applyCutoutAnimation(c, anim, isMoving, dx * posLerp, dy * posLerp, dtSec, t, 3, 9);
 
           const hpBar = c.getChildByName('hpBar') as PIXI.Graphics;
           if (hpBar) {
@@ -552,7 +572,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
           c.y += dy * posLerp;
           c.zIndex = c.y;
 
-          applyCutoutAnimation(c, anim, isMoving, dtSec, t, 10);
+          applyCutoutAnimation(c, anim, isMoving, dx * posLerp, dy * posLerp, dtSec, t, 5, 16);
 
           const ring = c.getChildByName('autoRing') as PIXI.Graphics;
           if (ring) {

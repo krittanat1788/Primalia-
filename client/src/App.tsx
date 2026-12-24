@@ -16,9 +16,13 @@ import {
 import { apiRequest, getStoredToken, setStoredToken } from './api';
 import { WorldCanvas } from './game/WorldCanvas';
 import { AuthScreen } from './ui/AuthScreen';
-import { GamePanels, type ActivePanel } from './ui/GamePanels';
+import { GamePanels, type PanelId } from './ui/GamePanels';
+import { hasAutoWork } from './ui/AutoFarmPanel';
+import { Hotbar, useHotbar } from './ui/Hotbar';
+import { Minimap } from './ui/Minimap';
 import type {
   AutoFarmConfig,
+  AutoFarmTarget,
   CharacterState,
   ChatMessage,
   FloatingTextEvent,
@@ -48,9 +52,10 @@ export function App() {
   const [traits, setTraits] = useState<TraitDef[]>([]);
   const [recipes, setRecipes] = useState<RecipeDef[]>([]);
   const [islands, setIslands] = useState<IslandDef[]>([]);
+  const [autoFarmTargets, setAutoFarmTargets] = useState<AutoFarmTarget[]>([]);
 
   // Dynamic panels
-  const [activePanel, setActivePanel] = useState<ActivePanel>(null);
+  const [openPanels, setOpenPanels] = useState<PanelId[]>([]); // open windows, front-most last
   const [marketListings, setMarketListings] = useState<MarketListing[]>([]);
   const [tradeOffers, setTradeOffers] = useState<P2PTradeOffer[]>([]);
   const [quests, setQuests] = useState<QuestProgress[]>([]);
@@ -71,6 +76,8 @@ export function App() {
   const itemsMap = useMemo(() => Object.fromEntries(items.map((i) => [i.id, i])), [items]);
   const traitsMap = useMemo(() => Object.fromEntries(traits.map((t) => [t.id, t])), [traits]);
 
+  const hotbar = useHotbar(character?.id, inventory, itemsMap);
+
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
@@ -78,12 +85,19 @@ export function App() {
 
   // Load configs once
   useEffect(() => {
-    apiRequest<{ items: ItemDef[]; traits: TraitDef[]; recipes: RecipeDef[]; islands: IslandDef[] }>('/configs')
+    apiRequest<{
+      items: ItemDef[];
+      traits: TraitDef[];
+      recipes: RecipeDef[];
+      islands: IslandDef[];
+      autoFarmTargets: AutoFarmTarget[];
+    }>('/configs')
       .then((cfg) => {
         setItems(cfg.items);
         setTraits(cfg.traits);
         setRecipes(cfg.recipes);
         setIslands(cfg.islands);
+        setAutoFarmTargets(cfg.autoFarmTargets);
       })
       .catch(() => {});
   }, []);
@@ -151,8 +165,21 @@ export function App() {
     };
   }, [token]);
 
-  const openPanel = async (panel: ActivePanel) => {
-    setActivePanel(panel);
+  const closePanel = (panel: PanelId) => setOpenPanels((open) => open.filter((p) => p !== panel));
+  const focusPanel = (panel: PanelId) =>
+    setOpenPanels((open) => (open[open.length - 1] === panel ? open : [...open.filter((p) => p !== panel), panel]));
+
+  // Esc closes the front-most window
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPanels((open) => (open.length ? open.slice(0, -1) : open));
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const openPanel = async (panel: PanelId) => {
+    focusPanel(panel);
     if (panel === 'market') {
       try {
         const [m, t] = await Promise.all([
@@ -167,6 +194,13 @@ export function App() {
     } else if (panel === 'shop') {
       apiRequest<any>('/shop').then(setShopState).catch(() => {});
     }
+  };
+
+  /** Menu buttons: open the window, bring it forward if covered, close it if already in front. */
+  const togglePanel = (panel: PanelId) => {
+    if (openPanels[openPanels.length - 1] === panel) closePanel(panel);
+    else if (openPanels.includes(panel)) focusPanel(panel);
+    else openPanel(panel);
   };
 
   const handleSendChat = (e: React.FormEvent) => {
@@ -190,6 +224,44 @@ export function App() {
 
   const isVip = Boolean(character.vipExpireAt && character.vipExpireAt > Date.now());
   const dayPhase = snapshot?.dayPhase || 'day';
+
+  const equipItem = async (uid: string) => {
+    try {
+      const res = await apiRequest('/inventory/equip', { method: 'POST', body: JSON.stringify({ uid }) });
+      setCharacter(res.character);
+      setInventory(res.inventory);
+    } catch (e: any) {
+      showToast(e.message);
+    }
+  };
+  const consumeItem = async (uid: string) => {
+    try {
+      const res = await apiRequest('/inventory/use', { method: 'POST', body: JSON.stringify({ uid }) });
+      setCharacter(res.character);
+      setInventory(res.inventory);
+      showToast('ใช้งานไอเทมเรียบร้อย!');
+    } catch (e: any) {
+      showToast(e.message);
+    }
+  };
+  const startBuild = (uid: string) => {
+    if (character.islandId !== 'home') {
+      showToast('กรุณาเดินทางกลับเกาะบ้าน (Home Island) ก่อนวางสิ่งปลูกสร้าง');
+      return;
+    }
+    setBuildItemUid(uid);
+  };
+
+  const activateHotbarItem = (item: InventoryItem, def: ItemDef) => {
+    if (def.category === 'structure') {
+      if (buildItemUid === item.uid) setBuildItemUid(null);
+      else startBuild(item.uid);
+    } else if (def.category === 'food' || def.category === 'consumable') {
+      consumeItem(item.uid);
+    } else {
+      equipItem(item.uid);
+    }
+  };
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#120f0c]">
@@ -297,7 +369,7 @@ export function App() {
 
         {/* Center: Day/Night Clock & Current Island */}
         <button
-          onClick={() => openPanel('islands')}
+          onClick={() => togglePanel('islands')}
           className="pointer-events-auto dst-panel rounded-xl px-4 py-2 flex items-center gap-3 hover:border-amber-400 transition"
         >
           {dayPhase === 'day' && <Sun className="w-5 h-5 text-amber-300" />}
@@ -316,10 +388,18 @@ export function App() {
         <div className="pointer-events-auto flex flex-col items-end gap-2">
           <div className="dst-panel rounded-xl px-3.5 py-2 flex items-center gap-4 text-xs font-bold">
             <div className="text-amber-200">🐚 {character.shells.toLocaleString()} Shells</div>
-            <button onClick={() => openPanel('shop')} className="text-amber-400 hover:text-amber-300">
+            <button onClick={() => togglePanel('shop')} className="text-amber-400 hover:text-amber-300">
               💎 {character.amber.toLocaleString()} Amber +
             </button>
           </div>
+
+          {snapshot && (
+            <Minimap
+              snapshot={snapshot}
+              selfCharId={character.id}
+              onMove={(x, y) => socketRef.current?.emit('player:move', { x, y })}
+            />
+          )}
 
           {(() => {
             const currentQuest = quests.find((q) => !q.claimed);
@@ -370,7 +450,7 @@ export function App() {
       </div>
 
       {/* === LIVE CHAT (Bottom-Left) === */}
-      <div className="fixed bottom-20 left-3 z-20 w-72 hidden md:flex flex-col dst-panel rounded-xl overflow-hidden opacity-90 hover:opacity-100 transition">
+      <div className="fixed bottom-20 max-xl:bottom-36 left-3 z-20 w-72 hidden md:flex flex-col dst-panel rounded-xl overflow-hidden opacity-90 hover:opacity-100 transition">
         <div className="h-32 overflow-y-auto p-2.5 space-y-1 text-[11px]">
           {chatMessages.map((m) => (
             <div key={m.id} className="leading-snug break-words">
@@ -410,12 +490,29 @@ export function App() {
         </form>
       </div>
 
-      {/* === BOTTOM ACTION BAR === */}
-      <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 dst-panel px-3 py-2 rounded-2xl">
+      {/* === HOTBAR + BOTTOM ACTION BAR === */}
+      <div className="pointer-events-none fixed bottom-3 inset-x-0 z-20 flex flex-col items-center gap-2">
+      <div className="pointer-events-auto">
+        <Hotbar
+          slots={hotbar.slots}
+          inventory={inventory}
+          itemsMap={itemsMap}
+          buildItemUid={buildItemUid}
+          onActivate={activateHotbarItem}
+          onClear={(index) => hotbar.assign(index, null)}
+          onEmpty={() => showToast('ช่องนี้ว่างอยู่ ตั้งไอเทมได้จากหน้าต่างกระเป๋า')}
+        />
+      </div>
+      <div className="pointer-events-auto flex items-center gap-2 dst-panel px-3 py-2 rounded-2xl">
         <button
           onClick={() => {
             if (character.islandId === 'home') {
               showToast('กรุณาเดินทางไปเกาะป่า (Wild Island) เพื่อเปิด Auto-Farm');
+              return;
+            }
+            if (!character.autoFarm.enabled && !hasAutoWork(character.autoFarm, autoFarmTargets, character.islandId)) {
+              showToast('สิ่งที่ตั้งไว้ให้ Auto ทำไม่มีบนเกาะนี้ เลือกใหม่ได้ที่ ตั้งค่า Auto');
+              openPanel('autofarm');
               return;
             }
             socketRef.current?.emit('player:autofarm', {
@@ -433,16 +530,16 @@ export function App() {
           {character.autoFarm.enabled ? 'AUTO: ON' : 'AUTO'}
         </button>
 
-        <button onClick={() => openPanel('autofarm')} className="px-2.5 py-2 rounded-xl dst-button text-[11px] text-stone-300">
+        <button onClick={() => togglePanel('autofarm')} className="px-2.5 py-2 rounded-xl dst-button text-[11px] text-stone-300">
           ตั้งค่า Auto
         </button>
-        <button onClick={() => openPanel('bag')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
+        <button onClick={() => togglePanel('bag')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
           <ShoppingBag className="w-4 h-4 text-amber-300" /> กระเป๋า
         </button>
-        <button onClick={() => openPanel('craft')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
+        <button onClick={() => togglePanel('craft')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
           <Hammer className="w-4 h-4 text-amber-300" /> คราฟต์
         </button>
-        <button onClick={() => openPanel('market')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5 relative">
+        <button onClick={() => togglePanel('market')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5 relative">
           <Store className="w-4 h-4 text-emerald-300" /> ตลาด/เทรด
           {tradeOffers.length > 0 && (
             <span className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-red-600 text-[10px] flex items-center justify-center font-bold">
@@ -450,12 +547,13 @@ export function App() {
             </span>
           )}
         </button>
-        <button onClick={() => openPanel('shop')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
+        <button onClick={() => togglePanel('shop')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
           <Crown className="w-4 h-4 text-amber-400" /> เติมเงิน
         </button>
-        <button onClick={() => openPanel('islands')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
+        <button onClick={() => togglePanel('islands')} className="px-3 py-2 rounded-xl dst-button text-xs font-semibold flex items-center gap-1.5">
           <Map className="w-4 h-4 text-sky-300" /> เกาะ
         </button>
+      </div>
       </div>
 
       {/* Toast Notification */}
@@ -465,165 +563,152 @@ export function App() {
         </div>
       )}
 
-      {/* Modals */}
-      <GamePanels
-        activePanel={activePanel}
-        onClose={() => setActivePanel(null)}
-        character={character}
-        inventory={inventory}
-        itemsMap={itemsMap}
-        traitsMap={traitsMap}
-        recipes={recipes}
-        islands={islands}
-        marketListings={marketListings}
-        tradeOffers={tradeOffers}
-        shopState={shopState}
-        onEquip={async (uid) => {
-          try {
-            const res = await apiRequest('/inventory/equip', { method: 'POST', body: JSON.stringify({ uid }) });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onUse={async (uid) => {
-          try {
-            const res = await apiRequest('/inventory/use', { method: 'POST', body: JSON.stringify({ uid }) });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            showToast('ใช้งานไอเทมเรียบร้อย!');
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onRepair={async (uid) => {
-          try {
-            const res = await apiRequest('/inventory/repair', { method: 'POST', body: JSON.stringify({ uid }) });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            showToast(`ซ่อมแซมสำเร็จ (-${res.cost} Shells)`);
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onStartBuild={(uid) => {
-          if (character.islandId !== 'home') {
-            showToast('กรุณาเดินทางกลับเกาะบ้าน (Home Island) ก่อนวางสิ่งปลูกสร้าง');
-            return;
-          }
-          setBuildItemUid(uid);
-        }}
-        onCraft={async (recipeId) => {
-          try {
-            const res = await apiRequest('/craft', { method: 'POST', body: JSON.stringify({ recipeId }) });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            const tMsg = res.traits?.length ? ` (สืบทอด ${res.traits.length} Trait ★)` : '';
-            showToast(`คราฟต์ ${res.craftedItem} สำเร็จ!${tMsg}`);
-            apiRequest<{ quests: QuestProgress[] }>('/quests').then((r) => setQuests(r.quests)).catch(() => {});
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onUpdateAutoFarm={(cfg: AutoFarmConfig) => {
-          socketRef.current?.emit('player:autofarm', cfg);
-        }}
-        onListMarket={async (uid, priceShells) => {
-          try {
-            const res = await apiRequest('/market/list', {
-              method: 'POST',
-              body: JSON.stringify({ uid, priceShells }),
-            });
-            setCharacter(res.character);
-            setInventory(res.inventory);
+      {/* Floating windows; sorted so that raising one never remounts another */}
+      {[...openPanels].sort().map((panel) => (
+        <GamePanels
+          key={panel}
+          panel={panel}
+          zIndex={30 + openPanels.indexOf(panel)}
+          onFocus={() => focusPanel(panel)}
+          onClose={() => closePanel(panel)}
+          character={character}
+          inventory={inventory}
+          itemsMap={itemsMap}
+          traitsMap={traitsMap}
+          recipes={recipes}
+          islands={islands}
+          autoFarmTargets={autoFarmTargets}
+          marketListings={marketListings}
+          tradeOffers={tradeOffers}
+          shopState={shopState}
+          hotbarSlots={hotbar.slots}
+          onAssignHotbar={hotbar.assign}
+          onEquip={equipItem}
+          onUse={consumeItem}
+          onStartBuild={startBuild}
+          onRepair={async (uid) => {
+            try {
+              const res = await apiRequest('/inventory/repair', { method: 'POST', body: JSON.stringify({ uid }) });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              showToast(`ซ่อมแซมสำเร็จ (-${res.cost} Shells)`);
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onCraft={async (recipeId) => {
+            try {
+              const res = await apiRequest('/craft', { method: 'POST', body: JSON.stringify({ recipeId }) });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              const tMsg = res.traits?.length ? ` (สืบทอด ${res.traits.length} Trait ★)` : '';
+              showToast(`คราฟต์ ${res.craftedItem} สำเร็จ!${tMsg}`);
+              apiRequest<{ quests: QuestProgress[] }>('/quests').then((r) => setQuests(r.quests)).catch(() => {});
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onUpdateAutoFarm={(cfg: AutoFarmConfig) => {
+            // Show it at once, so a quick second change builds on this one
+            setCharacter((c) => c && { ...c, autoFarm: cfg });
+            socketRef.current?.emit('player:autofarm', cfg);
+          }}
+          onListMarket={async (uid, priceShells) => {
+            try {
+              const res = await apiRequest('/market/list', {
+                method: 'POST',
+                body: JSON.stringify({ uid, priceShells }),
+              });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              setMarketListings(res.listings);
+              showToast('วางขายในตลาดกลางเรียบร้อย!');
+              apiRequest<{ quests: QuestProgress[] }>('/quests').then((r) => setQuests(r.quests)).catch(() => {});
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onBuyMarket={async (listingId) => {
+            try {
+              const res = await apiRequest('/market/buy', { method: 'POST', body: JSON.stringify({ listingId }) });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              setMarketListings(res.listings);
+              showToast('ซื้อไอเทมจากตลาดกลางสำเร็จ!');
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onCancelMarket={async (listingId) => {
+            try {
+              const res = await apiRequest('/market/cancel', { method: 'POST', body: JSON.stringify({ listingId }) });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              setMarketListings(res.listings);
+              showToast('ยกเลิกการขายและรับของคืนแล้ว');
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onRefreshMarket={async (search, category) => {
+            const qs = new URLSearchParams({ search, category }).toString();
+            const res = await apiRequest<{ listings: MarketListing[] }>(`/market?${qs}`);
             setMarketListings(res.listings);
-            showToast('วางขายในตลาดกลางเรียบร้อย!');
-            apiRequest<{ quests: QuestProgress[] }>('/quests').then((r) => setQuests(r.quests)).catch(() => {});
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onBuyMarket={async (listingId) => {
-          try {
-            const res = await apiRequest('/market/buy', { method: 'POST', body: JSON.stringify({ listingId }) });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            setMarketListings(res.listings);
-            showToast('ซื้อไอเทมจากตลาดกลางสำเร็จ!');
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onCancelMarket={async (listingId) => {
-          try {
-            const res = await apiRequest('/market/cancel', { method: 'POST', body: JSON.stringify({ listingId }) });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            setMarketListings(res.listings);
-            showToast('ยกเลิกการขายและรับของคืนแล้ว');
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onRefreshMarket={async (search, category) => {
-          const qs = new URLSearchParams({ search, category }).toString();
-          const res = await apiRequest<{ listings: MarketListing[] }>(`/market?${qs}`);
-          setMarketListings(res.listings);
-        }}
-        onSendTrade={async (targetName, itemUid, requestShells) => {
-          try {
-            const res = await apiRequest('/trade/send', {
-              method: 'POST',
-              body: JSON.stringify({ targetName, itemUid, requestShells }),
-            });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            setTradeOffers(res.offers);
-            showToast(`ส่งคำขอเทรดให้ ${targetName} แล้ว!`);
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onRespondTrade={async (offerId, accept) => {
-          try {
-            const res = await apiRequest('/trade/respond', {
-              method: 'POST',
-              body: JSON.stringify({ offerId, accept }),
-            });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            setTradeOffers(res.offers);
-            showToast(accept ? 'เทรดสำเร็จเรียบร้อย!' : 'ยกเลิก/ปฏิเสธคำขอเทรดแล้ว');
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onPurchasePack={async (packageId) => {
-          try {
-            const res = await apiRequest('/shop/purchase', { method: 'POST', body: JSON.stringify({ packageId }) });
-            setCharacter(res.character);
-            setInventory(res.inventory);
-            setShopState(res.shop);
-            showToast(`ซื้อ ${res.packageName} สำเร็จ!`);
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onEquipSkin={async (skinId) => {
-          try {
-            const res = await apiRequest('/shop/equip-skin', { method: 'POST', body: JSON.stringify({ skinId }) });
-            setCharacter(res.character);
-            showToast(`เปลี่ยนสกินเป็น ${skinId} แล้ว!`);
-          } catch (e: any) {
-            showToast(e.message);
-          }
-        }}
-        onTravel={(islandId) => {
-          setBuildItemUid(null);
-          socketRef.current?.emit('player:travel', { islandId });
-        }}
-      />
+          }}
+          onSendTrade={async (targetName, itemUid, requestShells) => {
+            try {
+              const res = await apiRequest('/trade/send', {
+                method: 'POST',
+                body: JSON.stringify({ targetName, itemUid, requestShells }),
+              });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              setTradeOffers(res.offers);
+              showToast(`ส่งคำขอเทรดให้ ${targetName} แล้ว!`);
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onRespondTrade={async (offerId, accept) => {
+            try {
+              const res = await apiRequest('/trade/respond', {
+                method: 'POST',
+                body: JSON.stringify({ offerId, accept }),
+              });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              setTradeOffers(res.offers);
+              showToast(accept ? 'เทรดสำเร็จเรียบร้อย!' : 'ยกเลิก/ปฏิเสธคำขอเทรดแล้ว');
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onPurchasePack={async (packageId) => {
+            try {
+              const res = await apiRequest('/shop/purchase', { method: 'POST', body: JSON.stringify({ packageId }) });
+              setCharacter(res.character);
+              setInventory(res.inventory);
+              setShopState(res.shop);
+              showToast(`ซื้อ ${res.packageName} สำเร็จ!`);
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onEquipSkin={async (skinId) => {
+            try {
+              const res = await apiRequest('/shop/equip-skin', { method: 'POST', body: JSON.stringify({ skinId }) });
+              setCharacter(res.character);
+              showToast(`เปลี่ยนสกินเป็น ${skinId} แล้ว!`);
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onTravel={(islandId) => {
+            setBuildItemUid(null);
+            socketRef.current?.emit('player:travel', { islandId });
+          }}
+        />
+      ))}
     </div>
   );
 }
