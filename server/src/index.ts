@@ -8,6 +8,7 @@ import { TRAIT_LIST } from './configs/traits.js';
 import { RECIPES } from './configs/recipes.js';
 import { ISLAND_LIST } from './configs/islands.js';
 import { ABILITY_LIST } from './configs/abilities.js';
+import { STARTER_PATHS, STARTER_SKINS } from './configs/starters.js';
 import { STAT_LIST } from './configs/stats.js';
 import { AUTOFARM_TARGETS, sanitizeAutoFarm } from './configs/autofarm.js';
 import {
@@ -87,13 +88,18 @@ app.get('/api/configs', (_req, res) => {
     autoFarmTargets: AUTOFARM_TARGETS,
     stats: STAT_LIST,
     abilities: ABILITY_LIST,
+    starters: { skins: STARTER_SKINS, paths: STARTER_PATHS },
   });
 });
 
 app.post('/api/auth/register', (req, res) => {
   try {
-    const { username, password, characterName } = req.body || {};
-    const result = registerUser(String(username || ''), String(password || ''), characterName ? String(characterName) : undefined);
+    const { username, password, characterName, skin, path } = req.body || {};
+    const result = registerUser(String(username || ''), String(password || ''), {
+      name: characterName ? String(characterName) : undefined,
+      skin: String(skin || ''),
+      path: String(path || ''),
+    });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });

@@ -25,6 +25,7 @@ import { DraggablePanel } from './ui/DraggablePanel';
 import { Minimap } from './ui/Minimap';
 import { StatPanel } from './ui/StatPanel';
 import { SurvivalAlert } from './ui/SurvivalAlert';
+import type { CreatorConfigs } from './ui/CharacterCreator';
 import type {
   AbilityCooldowns,
   AbilityDef,
@@ -42,6 +43,7 @@ import type {
   QuestProgress,
   RecipeDef,
   ShopPackage,
+  StarterChoices,
   StatDef,
   TraitDef,
   WorldActionEvent,
@@ -67,6 +69,7 @@ export function App() {
   const [autoFarmTargets, setAutoFarmTargets] = useState<AutoFarmTarget[]>([]);
   const [stats, setStats] = useState<StatDef[]>([]);
   const [abilities, setAbilities] = useState<AbilityDef[]>([]);
+  const [starters, setStarters] = useState<StarterChoices | null>(null);
 
   // Dynamic panels
   const [openPanels, setOpenPanels] = useState<PanelId[]>([]); // open windows, front-most last
@@ -111,27 +114,35 @@ export function App() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   };
 
-  // Load configs once
+  // Load configs once, trying again while the server is not up yet
   useEffect(() => {
-    apiRequest<{
-      items: ItemDef[];
-      traits: TraitDef[];
-      recipes: RecipeDef[];
-      islands: IslandDef[];
-      autoFarmTargets: AutoFarmTarget[];
-      stats: StatDef[];
-      abilities: AbilityDef[];
-    }>('/configs')
-      .then((cfg) => {
-        setItems(cfg.items);
-        setTraits(cfg.traits);
-        setRecipes(cfg.recipes);
-        setIslands(cfg.islands);
-        setAutoFarmTargets(cfg.autoFarmTargets);
-        setStats(cfg.stats);
-        setAbilities(cfg.abilities);
-      })
-      .catch(() => {});
+    let retry: ReturnType<typeof setTimeout>;
+    const load = () =>
+      apiRequest<{
+        items: ItemDef[];
+        traits: TraitDef[];
+        recipes: RecipeDef[];
+        islands: IslandDef[];
+        autoFarmTargets: AutoFarmTarget[];
+        stats: StatDef[];
+        abilities: AbilityDef[];
+        starters: StarterChoices;
+      }>('/configs')
+        .then((cfg) => {
+          setItems(cfg.items);
+          setTraits(cfg.traits);
+          setRecipes(cfg.recipes);
+          setIslands(cfg.islands);
+          setAutoFarmTargets(cfg.autoFarmTargets);
+          setStats(cfg.stats);
+          setAbilities(cfg.abilities);
+          setStarters(cfg.starters);
+        })
+        .catch(() => {
+          retry = setTimeout(load, 2000);
+        });
+    load();
+    return () => clearTimeout(retry);
   }, []);
 
   // Connect socket + hydrate player when logged in
@@ -250,8 +261,10 @@ export function App() {
   };
 
   if (!token || !character) {
+    const creator: CreatorConfigs | null = starters && { starters, items, stats, abilities };
     return (
       <AuthScreen
+        configs={creator}
         onSuccess={(data) => {
           setCharacter(data.character);
           setInventory(data.inventory);

@@ -89,8 +89,8 @@ export const ABILITY_LIST = Object.values(ABILITIES);
 
 export const NO_ABILITIES = Object.fromEntries(ABILITY_LIST.map((a) => [a.id, 0])) as AbilityLevels;
 
-/** Points still to be spent. They follow from the level, so older characters get theirs too. */
+/** Points still to be spent. They follow from the level, level 1 included, so older characters get theirs too. */
 export const freeAbilityPoints = (level: number, learned: AbilityLevels) =>
-  Math.max(0, (level - 1) * ABILITY_POINTS_PER_LEVEL - ABILITY_LIST.reduce((sum, { id }) => sum + learned[id], 0));
+  Math.max(0, level * ABILITY_POINTS_PER_LEVEL - ABILITY_LIST.reduce((sum, { id }) => sum + learned[id], 0));
 
 export const abilityResetCost = (level: number) => level * 50; // Shells

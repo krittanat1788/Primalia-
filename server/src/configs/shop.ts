@@ -63,6 +63,16 @@ export const SHOP_PACKAGES: ShopPackage[] = [
     bagSlotsAdd: 5,
   },
   {
+    id: 'skin_survivor',
+    code: 'SKIN_SURVIVOR',
+    name: 'Spiky Survivor Skin',
+    nameTh: 'สกินผู้รอดชีวิต',
+    description: 'ผมหนามกับผ้าคลุมสีน้ำตาล (แฟชั่นล้วน ไม่บวกสเตตัส)',
+    category: 'cosmetic',
+    priceAmber: 250,
+    skinUnlock: 'default',
+  },
+  {
     id: 'skin_plague_doctor',
     code: 'SKIN_PLAGUE',
     name: 'Gothic Plague Mask Skin',

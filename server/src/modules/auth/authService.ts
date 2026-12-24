@@ -4,8 +4,9 @@ import { v4 as uuid } from 'uuid';
 import { db, runInTransaction } from '../../db/database.js';
 import { ITEMS } from '../../configs/items.js';
 import { abilityResetCost, freeAbilityPoints, NO_ABILITIES } from '../../configs/abilities.js';
+import { STARTER_ITEMS, STARTER_PATHS, STARTER_SKINS } from '../../configs/starters.js';
 import { bareStats, freePoints, NO_STATS, resetCost } from '../../configs/stats.js';
-import type { AbilityLevels, CharacterSkills, AutoFarmConfig, CharacterState, CharacterStats, InventoryItem } from '../../../../shared/src/types.js';
+import type { AbilityLevels, CharacterSkills, AutoFarmConfig, CharacterState, CharacterStats, InventoryItem, StarterItem } from '../../../../shared/src/types.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'wildveil-dev-secret-change-in-prod';
 
@@ -31,9 +32,15 @@ export function expForNextLevel(level: number): number {
   return Math.floor(100 * Math.pow(level, 1.35));
 }
 
-export function registerUser(usernameRaw: string, password: string, characterNameRaw?: string) {
+interface NewCharacter {
+  name?: string;
+  skin: string;
+  path: string;
+}
+
+export function registerUser(usernameRaw: string, password: string, choice: NewCharacter) {
   const username = usernameRaw.trim().toLowerCase();
-  const characterName = (characterNameRaw || usernameRaw).trim();
+  const characterName = (choice.name || usernameRaw).trim();
 
   if (username.length < 3 || username.length > 24) {
     throw new Error('ชื่อผู้ใช้ต้องยาว 3–24 ตัวอักษร');
@@ -44,6 +51,11 @@ export function registerUser(usernameRaw: string, password: string, characterNam
   if (characterName.length < 2 || characterName.length > 20) {
     throw new Error('ชื่อตัวละครต้องยาว 2–20 ตัวอักษร');
   }
+
+  const skin = STARTER_SKINS.find((s) => s.id === choice.skin);
+  const path = STARTER_PATHS.find((p) => p.id === choice.path);
+  if (!skin) throw new Error('กรุณาเลือกรูปลักษณ์');
+  if (!path) throw new Error('กรุณาเลือกสายเริ่มต้น');
 
   const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
   if (existing) {
@@ -82,27 +94,36 @@ export function registerUser(usernameRaw: string, password: string, characterNam
       INSERT INTO characters (
         id, user_id, name, level, exp, shells, bag_slots, skin,
         hp, max_hp, energy, max_energy, hunger, max_hunger, fatigue, max_fatigue,
-        island_id, x, y, skills_json, autofarm_json
-      ) VALUES (?, ?, ?, 1, 0, 200, 24, 'default', 120, 120, 100, 100, 100, 100, 100, 100, 'meadow', 680, 520, ?, ?)
-    `).run(characterId, userId, characterName, JSON.stringify(defaultSkills), JSON.stringify(defaultAuto));
+        island_id, x, y, skills_json, autofarm_json, stats_json, abilities_json
+      ) VALUES (?, ?, ?, 1, 0, 200, 24, ?, 120, 120, 100, 100, 100, 100, 100, 100, 'meadow', 680, 520, ?, ?, ?, ?)
+    `).run(
+      characterId,
+      userId,
+      characterName,
+      skin.id,
+      JSON.stringify(defaultSkills),
+      JSON.stringify(defaultAuto),
+      JSON.stringify(path.stats),
+      JSON.stringify(path.abilities)
+    );
 
-    db.prepare('INSERT INTO unlocked_skins (user_id, skin_id) VALUES (?, ?)').run(userId, 'default');
+    db.prepare('INSERT INTO unlocked_skins (user_id, skin_id) VALUES (?, ?)').run(userId, skin.id);
 
     // Starter items (bound)
-    const addStarter = (itemId: string, qty: number, equip?: string) => {
+    const addStarter = ({ itemId, quantity, equip }: StarterItem) => {
       const def = ITEMS[itemId];
       if (!def) return;
       db.prepare(`
         INSERT INTO inventory_items (uid, character_id, item_id, quantity, durability, max_durability, repair_count, max_repair, traits_json, is_bound, equipped_slot)
         VALUES (?, ?, ?, ?, ?, ?, 0, 3, '[]', 1, ?)
-      `).run(uuid(), characterId, itemId, qty, def.maxDurability ?? null, def.maxDurability ?? null, equip ?? null);
+      `).run(uuid(), characterId, itemId, quantity, def.maxDurability ?? null, def.maxDurability ?? null, equip ?? null);
     };
 
-    addStarter('stone_axe', 1, 'tool');
-    addStarter('bone_spear', 1, 'weapon');
-    addStarter('berry', 8);
-    addStarter('healing_salve', 3);
-    addStarter('campfire_kit', 1);
+    for (const item of STARTER_ITEMS) {
+      const extra = path.items.find((i) => i.itemId === item.itemId)?.quantity ?? 0; // one stack, not two
+      addStarter({ ...item, quantity: item.quantity + extra });
+    }
+    path.items.filter((i) => !STARTER_ITEMS.some((s) => s.itemId === i.itemId)).forEach(addStarter);
 
     // Starter campfire on Home Island
     db.prepare(

@@ -57,8 +57,8 @@ export const NO_STATS: CharacterStats = { power: 0, toughness: 0, agility: 0, cr
 
 const spent = (stats: CharacterStats) => STAT_LIST.reduce((sum, { id }) => sum + stats[id], 0);
 
-/** Points still to be placed. They follow from the level, so older characters get theirs too. */
-export const freePoints = (level: number, stats: CharacterStats) => Math.max(0, (level - 1) * STAT_POINTS_PER_LEVEL - spent(stats));
+/** Points still to be placed. They follow from the level, level 1 included, so older characters get theirs too. */
+export const freePoints = (level: number, stats: CharacterStats) => Math.max(0, level * STAT_POINTS_PER_LEVEL - spent(stats));
 
 export const resetCost = (level: number) => level * 50; // Shells
 

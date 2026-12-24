@@ -135,6 +135,32 @@ export interface AbilityDef {
 /** Milliseconds until each ability is ready again, and how long the whole wait is. */
 export type AbilityCooldowns = Partial<Record<AbilityId, { left: number; total: number }>>;
 
+export interface StarterSkin {
+  id: string;
+  nameTh: string;
+}
+
+export interface StarterItem {
+  itemId: string;
+  quantity: number;
+  equip?: 'weapon' | 'tool' | 'armor' | 'light';
+}
+
+/** What a new character may begin as. */
+export interface StarterPath {
+  id: string;
+  nameTh: string;
+  descriptionTh: string;
+  stats: Partial<CharacterStats>;
+  abilities: Partial<AbilityLevels>;
+  items: StarterItem[]; // on top of what everybody gets
+}
+
+export interface StarterChoices {
+  skins: StarterSkin[];
+  paths: StarterPath[];
+}
+
 export interface CharacterState {
   id: string;
   userId: string;
