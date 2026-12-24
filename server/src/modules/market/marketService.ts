@@ -2,7 +2,7 @@ import { v4 as uuid } from 'uuid';
 import { db, runInTransaction } from '../../db/database.js';
 import { ITEMS } from '../../configs/items.js';
 import { getCharacterState, getInventory } from '../auth/authService.js';
-import { addItemToInventory } from '../crafting/craftService.js';
+import { transferItemToInventory } from '../crafting/craftService.js';
 import type { InventoryItem, MarketListing, P2PTradeOffer } from '../../../../shared/src/types.js';
 
 export function listMarketItems(search?: string, category?: string): MarketListing[] {
@@ -88,7 +88,7 @@ export function buyMarketListing(buyerId: string, listingId: string) {
     }
 
     const item = JSON.parse(row.item_json) as InventoryItem;
-    const added = addItemToInventory(buyerId, item.itemId, item.quantity, item.traits, false);
+    const added = transferItemToInventory(buyerId, item);
     if (!added) throw new Error('กระเป๋าเต็ม กรุณาเคลียร์ช่องก่อนซื้อ');
 
     // Calculate Market Tax (7% normal, 5% Monthly Pass)
@@ -123,7 +123,7 @@ export function cancelMarketListing(characterId: string, listingId: string) {
     if (!row) throw new Error('ไม่พบรายการขายของคุณ');
 
     const item = JSON.parse(row.item_json) as InventoryItem;
-    const added = addItemToInventory(characterId, item.itemId, item.quantity, item.traits, false);
+    const added = transferItemToInventory(characterId, item);
     if (!added) throw new Error('กระเป๋าเต็ม ไม่สามารถรับของคืนได้');
 
     db.prepare("UPDATE market_listings SET status = 'cancelled' WHERE id = ?").run(listingId);
@@ -206,7 +206,11 @@ export function respondP2PTradeOffer(characterId: string, offerId: string, accep
       if (row.to_char_id !== characterId && row.from_char_id !== characterId) {
         throw new Error('ไม่มีสิทธิ์ยกเลิกคำขอนี้');
       }
-      addItemToInventory(row.from_char_id, item.itemId, item.quantity, item.traits, false);
+      // The sender may be offline or full, so a declined item always goes back, even over the bag limit
+      const senderCancels = row.from_char_id === characterId;
+      if (!transferItemToInventory(row.from_char_id, item, !senderCancels)) {
+        throw new Error('กระเป๋าเต็ม ไม่สามารถรับของคืนได้');
+      }
       db.prepare("UPDATE trade_offers SET status = 'declined' WHERE id = ?").run(offerId);
       return {
         fromCharId: row.from_char_id,
@@ -224,7 +228,7 @@ export function respondP2PTradeOffer(characterId: string, offerId: string, accep
       throw new Error('เงิน Shells ของคุณไม่พอสำหรับแลกเปลี่ยน');
     }
 
-    const added = addItemToInventory(characterId, item.itemId, item.quantity, item.traits, false);
+    const added = transferItemToInventory(characterId, item);
     if (!added) throw new Error('กระเป๋าของคุณเต็ม');
 
     if (row.request_shells > 0) {

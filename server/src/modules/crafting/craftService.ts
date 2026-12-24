@@ -54,6 +54,40 @@ export function addItemToInventory(
   return true;
 }
 
+/**
+ * Hand over an item that already exists (market, trade, returns), keeping its wear and repair count.
+ * `force` ignores the bag limit, for returning an owner's item that would otherwise be lost.
+ */
+export function transferItemToInventory(characterId: string, item: InventoryItem, force = false): boolean {
+  const { bag_slots } = db.prepare('SELECT bag_slots FROM characters WHERE id = ?').get(characterId) as {
+    bag_slots: number;
+  };
+  const isFull = getInventory(characterId).length >= bag_slots;
+
+  // Plain stackables merge into existing stacks. A forced return into a full bag skips this,
+  // because a partial merge followed by the insert below would duplicate items.
+  if (item.maxDurability === undefined && item.traits.length === 0 && !(isFull && force)) {
+    return addItemToInventory(characterId, item.itemId, item.quantity, [], false);
+  }
+  if (isFull && !force) return false;
+
+  db.prepare(`
+    INSERT INTO inventory_items (uid, character_id, item_id, quantity, durability, max_durability, repair_count, max_repair, traits_json, is_bound, equipped_slot)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
+  `).run(
+    uuid(),
+    characterId,
+    item.itemId,
+    item.quantity,
+    item.durability ?? null,
+    item.maxDurability ?? null,
+    item.repairCount,
+    item.maxRepair,
+    JSON.stringify(item.traits)
+  );
+  return true;
+}
+
 export function addSkillExp(characterId: string, tree: SkillTree, amount: number) {
   const row = db.prepare('SELECT skills_json FROM characters WHERE id = ?').get(characterId) as { skills_json: string };
   const skills = JSON.parse(row.skills_json);

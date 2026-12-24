@@ -4,6 +4,9 @@ import { SHOP_PACKAGES } from '../../configs/shop.js';
 import { getCharacterState, getInventory } from '../auth/authService.js';
 import { addItemToInventory } from '../crafting/craftService.js';
 
+// There is no payment gateway yet, so real-money packages stay closed unless a developer opts in locally
+const TEST_PURCHASES = process.env.ALLOW_TEST_PURCHASES === '1';
+
 export function getShopState(userId: string) {
   const purchasedRows = db
     .prepare('SELECT DISTINCT package_id FROM purchases WHERE user_id = ?')
@@ -14,6 +17,7 @@ export function getShopState(userId: string) {
 
   return {
     packages: SHOP_PACKAGES,
+    testPurchases: TEST_PURCHASES,
     purchasedOneTime: purchasedRows.map((r) => r.package_id),
     unlockedSkins: skinRows.map((r) => r.skin_id),
   };
@@ -22,6 +26,7 @@ export function getShopState(userId: string) {
 export function purchasePackage(userId: string, characterId: string, packageId: string) {
   const pkg = SHOP_PACKAGES.find((p) => p.id === packageId);
   if (!pkg) throw new Error('ไม่พบแพคเกจนี้ในร้านค้า');
+  if (pkg.priceThb && !TEST_PURCHASES) throw new Error('ระบบเติมเงินยังไม่เปิดให้บริการ');
 
   return runInTransaction(() => {
     if (pkg.oneTimeOnly) {

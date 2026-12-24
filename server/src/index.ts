@@ -296,6 +296,27 @@ io.use((socket, next) => {
 
 io.on('connection', (socket) => {
   const auth = (socket as any).auth as AuthPayload;
+
+  // Payloads come straight from the browser: a missing or malformed one must never take the server down
+  const on = (event: string, handler: (payload: any) => void) => {
+    socket.on(event, (payload: unknown) => {
+      try {
+        handler(payload && typeof payload === 'object' ? payload : {});
+      } catch (err: any) {
+        socket.emit('world:error', err.message);
+      }
+    });
+  };
+
+  // One live connection per character: the newest tab takes over from the previous one
+  const previousSocketId = world.getSocketIdForPlayer(auth.characterId);
+  if (previousSocketId) {
+    const previous = io.sockets.sockets.get(previousSocketId);
+    previous?.emit('session:replaced');
+    world.leavePlayer(previousSocketId);
+    previous?.disconnect();
+  }
+
   const snapshot = world.joinPlayer(socket.id, auth.characterId);
   const roomKey = world.getRoomKeyForPlayer(auth.characterId)!;
   socket.join(roomKey);
@@ -303,15 +324,15 @@ io.on('connection', (socket) => {
   socket.emit('world:snapshot', snapshot);
   socket.emit('chat:history', recentChat);
 
-  socket.on('player:move', ({ x, y }: { x: number; y: number }) => {
+  on('player:move', ({ x, y }: { x: number; y: number }) => {
     world.setMoveTarget(auth.characterId, Number(x), Number(y));
   });
 
-  socket.on('player:interact', ({ targetType, targetId }: { targetType: 'resource' | 'mob'; targetId: string }) => {
+  on('player:interact', ({ targetType, targetId }: { targetType: 'resource' | 'mob'; targetId: string }) => {
     world.interactTarget(auth.characterId, targetType, targetId);
   });
 
-  socket.on('player:autofarm', (config) => {
+  on('player:autofarm', (config) => {
     const updated = world.updateAutoFarm(auth.characterId, sanitizeAutoFarm(config));
     socket.emit('player:update', {
       character: updated,
@@ -319,36 +340,28 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('player:travel', ({ islandId }: { islandId: string }) => {
-    try {
-      const oldRoom = world.getRoomKeyForPlayer(auth.characterId);
-      if (oldRoom) socket.leave(oldRoom);
-      const res = world.travelToIsland(auth.characterId, islandId);
-      socket.join(res.roomKey);
-      socket.emit('world:snapshot', res.snapshot);
-      socket.emit('player:update', {
-        character: res.character,
-        inventory: getInventory(auth.characterId),
-      });
-    } catch (err: any) {
-      socket.emit('world:error', err.message);
-    }
+  on('player:travel', ({ islandId }: { islandId: string }) => {
+    const oldRoom = world.getRoomKeyForPlayer(auth.characterId);
+    const res = world.travelToIsland(auth.characterId, String(islandId || ''));
+    if (oldRoom) socket.leave(oldRoom);
+    socket.join(res.roomKey);
+    socket.emit('world:snapshot', res.snapshot);
+    socket.emit('player:update', {
+      character: res.character,
+      inventory: getInventory(auth.characterId),
+    });
   });
 
-  socket.on('player:build', ({ itemUid, x, y }: { itemUid: string; x: number; y: number }) => {
-    try {
-      const res = world.placeStructure(auth.characterId, itemUid, Number(x), Number(y));
-      socket.emit('world:snapshot', res.snapshot);
-      socket.emit('player:update', {
-        character: res.character,
-        inventory: res.inventory,
-      });
-    } catch (err: any) {
-      socket.emit('world:error', err.message);
-    }
+  on('player:build', ({ itemUid, x, y }: { itemUid: string; x: number; y: number }) => {
+    const res = world.placeStructure(auth.characterId, itemUid, Number(x), Number(y));
+    socket.emit('world:snapshot', res.snapshot);
+    socket.emit('player:update', {
+      character: res.character,
+      inventory: res.inventory,
+    });
   });
 
-  socket.on('chat:send', ({ channel, text }: { channel: 'global' | 'trade'; text: string }) => {
+  on('chat:send', ({ channel, text }: { channel: 'global' | 'trade'; text: string }) => {
     const clean = String(text || '').trim().slice(0, 200);
     if (!clean) return;
     const char = getCharacterState(auth.characterId);
