@@ -61,6 +61,7 @@ export function App() {
   const [quests, setQuests] = useState<QuestProgress[]>([]);
   const [shopState, setShopState] = useState<{
     packages: ShopPackage[];
+    testPurchases: boolean;
     purchasedOneTime: string[];
     unlockedSkins: string[];
   } | null>(null);
@@ -70,6 +71,8 @@ export function App() {
   const [chatInput, setChatInput] = useState('');
   const [chatChannel, setChatChannel] = useState<'global' | 'trade'>('global');
   const [toast, setToast] = useState<string | null>(null);
+
+  const [sessionReplaced, setSessionReplaced] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
 
@@ -147,6 +150,7 @@ export function App() {
       setActionEvents([ev]);
     });
     socket.on('world:error', (msg: string) => showToast(msg));
+    socket.on('session:replaced', () => setSessionReplaced(true));
     socket.on('chat:history', (msgs: ChatMessage[]) => setChatMessages(msgs));
     socket.on('chat:message', (msg: ChatMessage) => {
       setChatMessages((prev) => [...prev.slice(-49), msg]);
@@ -219,6 +223,20 @@ export function App() {
           setToken(data.token);
         }}
       />
+    );
+  }
+
+  if (sessionReplaced) {
+    return (
+      <div className="fixed inset-0 flex flex-col items-center justify-center gap-4 bg-stone-950 text-center text-amber-100 p-6">
+        <p className="font-bold">ตัวละครนี้ถูกเปิดเล่นในแท็บหรืออุปกรณ์อื่นแล้ว</p>
+        <button
+          onClick={() => window.location.reload()}
+          className="px-5 py-2 rounded-lg bg-amber-700 hover:bg-amber-600 text-sm font-bold text-white"
+        >
+          กลับมาเล่นที่นี่
+        </button>
+      </div>
     );
   }
 

@@ -43,7 +43,7 @@ interface PanelsProps {
   autoFarmTargets: AutoFarmTarget[];
   marketListings: MarketListing[];
   tradeOffers: P2PTradeOffer[];
-  shopState: { packages: ShopPackage[]; purchasedOneTime: string[]; unlockedSkins: string[] } | null;
+  shopState: { packages: ShopPackage[]; testPurchases: boolean; purchasedOneTime: string[]; unlockedSkins: string[] } | null;
   hotbarSlots: HotbarSlots;
   onAssignHotbar: (index: number, item: InventoryItem | null) => void;
   onEquip: (uid: string) => void;
@@ -579,7 +579,8 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                 {props.shopState.packages.map((pkg) => {
                   const alreadyBought = pkg.oneTimeOnly && props.shopState!.purchasedOneTime.includes(pkg.id);
                   const skinOwned = pkg.skinUnlock && props.shopState!.unlockedSkins.includes(pkg.skinUnlock);
-                  const disabled = Boolean(alreadyBought || skinOwned);
+                  const paymentClosed = Boolean(pkg.priceThb) && !props.shopState!.testPurchases;
+                  const disabled = Boolean(alreadyBought || skinOwned || paymentClosed);
 
                   return (
                     <div key={pkg.id} className="p-4 rounded-xl bg-black/45 border border-stone-700/80 flex flex-col justify-between relative">
@@ -601,6 +602,8 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
                           ? 'ซื้อไปแล้ว'
                           : skinOwned
                           ? 'มีสกินนี้แล้ว'
+                          : paymentClosed
+                          ? `฿${pkg.priceThb} — ยังไม่เปิดให้บริการ`
                           : pkg.priceThb
                           ? `เติมเงิน ฿${pkg.priceThb} (โหมดทดสอบ)`
                           : `ซื้อด้วย 💎 ${pkg.priceAmber} Amber`}

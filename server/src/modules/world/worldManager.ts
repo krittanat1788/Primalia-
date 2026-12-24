@@ -308,7 +308,8 @@ export class WorldManager {
     const charId = this.socketToChar.get(socketId);
     if (!charId) return;
     const p = this.players.get(charId);
-    if (p) {
+    // A newer connection may already own this character
+    if (p && p.socketId === socketId) {
       this.persistPlayer(p);
       this.players.delete(charId);
     }
@@ -317,6 +318,10 @@ export class WorldManager {
 
   public getRoomKeyForPlayer(characterId: string): string | null {
     return this.players.get(characterId)?.roomKey ?? null;
+  }
+
+  public getSocketIdForPlayer(characterId: string): string | null {
+    return this.players.get(characterId)?.socketId ?? null;
   }
 
   public syncCharacterFromDb(characterId: string) {
@@ -338,7 +343,7 @@ export class WorldManager {
 
   public setMoveTarget(characterId: string, x: number, y: number) {
     const p = this.players.get(characterId);
-    if (!p) return;
+    if (!p || !Number.isFinite(x) || !Number.isFinite(y)) return;
     const def = ISLANDS[p.islandId];
     p.targetX = Math.max(40, Math.min(def.width - 40, x));
     p.targetY = Math.max(40, Math.min(def.height - 40, y));
@@ -357,7 +362,7 @@ export class WorldManager {
   }
 
   public travelToIsland(characterId: string, targetIslandId: string): { roomKey: string; snapshot: WorldSnapshot; character: CharacterState } {
-    const def = ISLANDS[targetIslandId];
+    const def = Object.hasOwn(ISLANDS, targetIslandId) ? ISLANDS[targetIslandId] : undefined;
     if (!def) throw new Error('ไม่พบเกาะปลายทาง');
 
     const p = this.players.get(characterId);
@@ -399,6 +404,8 @@ export class WorldManager {
     if (!p || p.islandId !== 'home') {
       throw new Error('สามารถวางสิ่งปลูกสร้างได้เฉพาะบนเกาะบ้าน (Home Island) เท่านั้น');
     }
+
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('ตำแหน่งที่วางไม่ถูกต้อง');
 
     const inv = getInventory(characterId);
     const item = inv.find((i) => i.uid === itemUid);
