@@ -17,6 +17,7 @@ export interface MobDef {
 
 /** At most this many mobs pick a fight with one player at a time; those the player hits come on top. */
 export const MAX_HUNTERS = 2;
+export const MOB_MIN_HIT = 0.25; // of its attack gets through any armour
 export const MOB_REACH = 75; // attacks from this close
 export const MOB_LEASH = 700; // gives up this far from home
 export const NOTICE_MS = 600; // stands and stares before it charges, so the player can react

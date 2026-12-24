@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import * as PIXI from 'pixi.js';
 import type { FloatingTextEvent, ResourceNodeState, WorldActionEvent, WorldSnapshot } from '../../../shared/src/types';
+import { drawAbilityBurst, drawAura } from './abilityFx';
 import {
   createMobSprite,
   createPlayerSprite,
@@ -12,7 +13,7 @@ import {
   preloadGameSprites,
 } from './dstSprites';
 import { angleTo, DirectionalSprite } from './directionalSprite';
-import { getDarkness, getLights, isVisible, paintDarkness } from './nightLight';
+import { getDarkness, getLights, getVisibility, isVisible, paintDarkness } from './nightLight';
 import { drawHills, drawIsland, SEA_COLOR } from './islandGround';
 import { GroundTiles } from './groundTiles';
 import { Motion } from './motion';
@@ -34,8 +35,8 @@ const RESOURCE_CURSORS: Record<ResourceNodeState['type'], string> = {
 interface WorldCanvasProps {
   snapshot: WorldSnapshot | null;
   selfCharId: string;
-  floatingEvents: FloatingTextEvent[];
-  actionEvents: WorldActionEvent[];
+  floatingQueue: React.RefObject<FloatingTextEvent[]>; // emptied as they are shown
+  actionQueue: React.RefObject<WorldActionEvent[]>;
   buildItemUid: string | null;
   onMove: (x: number, y: number, direct?: boolean) => void; // direct: steer that way, without finding a way round
   onInteract: (targetType: 'resource' | 'mob', targetId: string) => void;
@@ -66,8 +67,8 @@ interface Particle {
 export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   snapshot,
   selfCharId,
-  floatingEvents,
-  actionEvents,
+  floatingQueue,
+  actionQueue,
   buildItemUid,
   onMove,
   onInteract,
@@ -77,8 +78,6 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   const snapshotRef = useRef<WorldSnapshot | null>(snapshot);
   const buildUidRef = useRef<string | null>(buildItemUid);
   const callbacksRef = useRef({ onMove, onInteract, onBuildAt });
-  const floatingQueueRef = useRef<FloatingTextEvent[]>([]);
-  const actionQueueRef = useRef<WorldActionEvent[]>([]);
   const motionRef = useRef(new Motion());
 
   snapshotRef.current = snapshot;
@@ -88,18 +87,6 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   useLayoutEffect(() => {
     if (snapshot) motionRef.current.add(snapshot, performance.now());
   }, [snapshot]);
-
-  useEffect(() => {
-    if (floatingEvents.length > 0) {
-      floatingQueueRef.current.push(...floatingEvents);
-    }
-  }, [floatingEvents]);
-
-  useEffect(() => {
-    if (actionEvents.length > 0) {
-      actionQueueRef.current.push(...actionEvents);
-    }
-  }, [actionEvents]);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -112,9 +99,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
     const animStates = new Map<string, EntityAnimState>();
     const activeFloaters: { text: PIXI.Text; life: number }[] = [];
     const particles: Particle[] = [];
-    const slashEffects: { g: PIXI.Graphics; life: number }[] = [];
+    const slashEffects: { g: PIXI.Graphics; life: number; speed: number }[] = [];
 
-    const keysDown = new Set<string>();
+    const keysDown = new Set<string>(); // physical keys, so walking also works with a Thai keyboard layout
     let lastWasdSend = 0;
     let camX = 680;
     let camY = 520;
@@ -142,13 +129,15 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
-      keysDown.add(e.key.toLowerCase());
+      keysDown.add(e.code);
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      keysDown.delete(e.key.toLowerCase());
+      keysDown.delete(e.code);
     };
+    const releaseKeys = () => keysDown.clear(); // a key let go in another window is never reported here
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releaseKeys);
 
     (async () => {
       await app.init({
@@ -219,11 +208,22 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         g.y = y - 24;
         g.rotation = angle;
         fxLayer.addChild(g);
-        slashEffects.push({ g, life: 1 });
+        slashEffects.push({ g, life: 1, speed: 6.5 });
+      };
+
+      const spawnAbility = (act: WorldActionEvent, c: PIXI.Container) => {
+        const g = act.ability ? drawAbilityBurst(act.ability) : null;
+        if (g) {
+          const atTarget = act.ability === 'smash';
+          g.position.set(atTarget ? act.targetX : c.x, atTarget ? act.targetY - 24 : c.y - 6);
+          fxLayer.addChild(g);
+          slashEffects.push({ g, life: 1, speed: 2.6 });
+        }
+        spawnParticles(c.x, c.y - 4, 0x8c7a62, 10, 3);
       };
 
       // What a click at this world position would interact with; mobs win over resources,
-      // and what the dark hides can be neither pointed at nor clicked
+      // and those hidden by the dark can be neither pointed at nor clicked
       const pickTarget = (
         snap: WorldSnapshot,
         worldX: number,
@@ -235,7 +235,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
           }
         }
         for (const r of snap.resources) {
-          if (!r.depleted && Math.hypot(r.x - worldX, r.y - worldY) < 46 && isVisible(snap, r.x, r.y)) {
+          if (!r.depleted && Math.hypot(r.x - worldX, r.y - worldY) < 46) {
             return { type: 'resource', id: r.id, cursor: RESOURCE_CURSORS[r.type] };
           }
         }
@@ -393,14 +393,17 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         }
 
         // Process queued combat/gather action animations
-        while (actionQueueRef.current.length > 0) {
-          const act = actionQueueRef.current.shift()!;
+        const actions = actionQueue.current!;
+        while (actions.length > 0) {
+          const act = actions.shift()!;
           // Trigger actor lunge
           for (const [key, c] of entityContainers.entries()) {
             const isActor =
               (act.actorType === 'player' && key.startsWith(`player_${act.actorId}_`)) ||
               (act.actorType === 'mob' && key === `mob_${act.actorId}`);
-            if (isActor) {
+            if (isActor && act.kind === 'ability') {
+              spawnAbility(act, c);
+            } else if (isActor) {
               const anim = getAnim(key);
               const dx = act.targetX - c.x;
               const dy = act.targetY - c.y;
@@ -442,10 +445,10 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         if (me && now - lastWasdSend > 95) {
           let dx = 0;
           let dy = 0;
-          if (keysDown.has('w') || keysDown.has('arrowup')) dy -= 1;
-          if (keysDown.has('s') || keysDown.has('arrowdown')) dy += 1;
-          if (keysDown.has('a') || keysDown.has('arrowleft')) dx -= 1;
-          if (keysDown.has('d') || keysDown.has('arrowright')) dx += 1;
+          if (keysDown.has('KeyW') || keysDown.has('ArrowUp')) dy -= 1;
+          if (keysDown.has('KeyS') || keysDown.has('ArrowDown')) dy += 1;
+          if (keysDown.has('KeyA') || keysDown.has('ArrowLeft')) dx -= 1;
+          if (keysDown.has('KeyD') || keysDown.has('ArrowRight')) dx += 1;
           if (dx !== 0 || dy !== 0) {
             lastWasdSend = now;
             const len = Math.hypot(dx, dy);
@@ -554,6 +557,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
           }
 
           const { travelled, isMoving } = moveTo(c, anim, placeOf(m), stillStep);
+          c.alpha = getVisibility(snap, c.x, c.y);
+          c.visible = c.alpha > 0.02;
           const prey = m.targetPlayerId && !isMoving && snap.players.find((p) => p.id === m.targetPlayerId);
           if (prey) anim.facing = Math.atan2(prey.y - m.y, prey.x - m.x);
           animateBody(c, anim, isMoving, travelled, dtSec, t, m.defId === 'wildwood_raptor' ? 11 : m.defId === 'compysaur' ? 9 : 6.5);
@@ -591,6 +596,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             const autoRing = new PIXI.Graphics();
             autoRing.name = 'autoRing';
             c.addChildAt(autoRing, 0);
+            const aura = new PIXI.Graphics();
+            aura.name = 'aura';
+            c.addChild(aura);
 
             const nameTxt = new PIXI.Text({
               text: `Lv.${p.level} ${p.name}`,
@@ -640,6 +648,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
               ring.ellipse(0, 4, 28 + Math.sin(t * 6) * 3, 13).stroke({ color: 0xf59e0b, width: 2.5, alpha: 0.85 });
             }
           }
+
+          drawAura(c.getChildByName('aura') as PIXI.Graphics, p.effects, t, anim.heading);
 
           if (p.id === selfCharId) {
             selfContainer = c;
@@ -694,7 +704,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         // Update slash arcs
         for (let i = slashEffects.length - 1; i >= 0; i--) {
           const sl = slashEffects[i];
-          sl.life -= dtSec * 6.5;
+          sl.life -= dtSec * sl.speed;
           sl.g.alpha = Math.max(0, sl.life);
           sl.g.scale.set(1 + (1 - sl.life) * 0.35);
           if (sl.life <= 0) {
@@ -705,8 +715,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         }
 
         // Spawn floating combat/loot text
-        while (floatingQueueRef.current.length > 0) {
-          const ev = floatingQueueRef.current.shift()!;
+        const texts = floatingQueue.current!;
+        while (texts.length > 0) {
+          const ev = texts.shift()!;
           const txt = new PIXI.Text({
             text: ev.text,
             style: { fontSize: 14, fontWeight: 'bold', fill: ev.color, stroke: { color: '#100c09', width: 3.5 } },
@@ -767,6 +778,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       destroyed = true;
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releaseKeys);
       try {
         app.destroy(true);
       } catch {

@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS characters (
   y DOUBLE NOT NULL DEFAULT 500,
   skills_json JSON NOT NULL,
   autofarm_json JSON NOT NULL,
+  stats_json JSON NOT NULL,
+  abilities_json JSON NOT NULL,
   CONSTRAINT fk_char_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 

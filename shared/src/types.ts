@@ -100,6 +100,41 @@ export interface CharacterSkills {
   craft: { level: number; exp: number };
 }
 
+export type StatId = 'power' | 'toughness' | 'agility' | 'craft';
+export type CharacterStats = Record<StatId, number>; // points placed in each
+
+export interface StatDef {
+  id: StatId;
+  nameTh: string;
+  descriptionTh: string;
+  cap: number; // most points it takes
+  effects: { labelTh: string; perPoint: number; unit?: '%' }[];
+}
+
+export type AbilityId = 'smash' | 'whirl' | 'guard' | 'recover' | 'dash' | 'windrun' | 'sweep' | 'keenEye';
+export type AbilityLevels = Record<AbilityId, number>; // 0 = not learned
+
+export interface AbilityLevel {
+  amount: number; // what it means depends on the ability
+  seconds?: number; // how long it lasts
+  cooldownMs: number;
+  effectTh: string;
+}
+
+export interface AbilityDef {
+  id: AbilityId;
+  branch: 'hunt' | 'protect' | 'move' | 'gather';
+  nameTh: string;
+  descriptionTh: string;
+  passive?: boolean; // always on, so it needs no key
+  energy: number;
+  needs?: { id: AbilityId; level: number };
+  levels: AbilityLevel[]; // [0] = level 1
+}
+
+/** Milliseconds until each ability is ready again, and how long the whole wait is. */
+export type AbilityCooldowns = Partial<Record<AbilityId, { left: number; total: number }>>;
+
 export interface CharacterState {
   id: string;
   userId: string;
@@ -122,6 +157,17 @@ export interface CharacterState {
   maxFatigue: number;
   atk: number;
   def: number;
+  gatherPower: number;
+  moveSpeedPct: number; // on top of the normal speed
+  attackSpeedPct: number;
+  extraYieldPct: number;
+  stats: CharacterStats;
+  statPoints: number; // not placed yet
+  statResetCost: number; // Shells
+  energySavePct: number; // taken off what abilities cost
+  abilities: AbilityLevels;
+  abilityPoints: number; // not spent yet
+  abilityResetCost: number; // Shells
   islandId: string;
   x: number;
   y: number;
@@ -174,6 +220,7 @@ export interface OtherPlayerState {
   skin: string;
   torch: boolean; // carrying a torch; it is lit from dusk to dawn
   autoFarming: boolean;
+  effects: AbilityId[]; // abilities working on them right now
 }
 
 /** Water nobody can wade through. */
@@ -259,7 +306,8 @@ export interface WorldActionEvent {
   targetId?: string;
   targetX: number;
   targetY: number;
-  kind: 'attack' | 'gather';
+  kind: 'attack' | 'gather' | 'ability';
+  ability?: AbilityId;
 }
 
 export interface MarketListing {

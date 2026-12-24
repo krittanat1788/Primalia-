@@ -10,8 +10,9 @@ export interface Light {
 // Only fire gives light, in world pixels. Keep in step with server/src/configs/survival.ts
 const LIGHT_RADIUS: Partial<Record<StructureState['type'], number>> = { campfire: 230, torch_post: 270 };
 const TORCH_RADIUS = 200;
+const MOONLIT_NIGHT = 0.74; // 1 would be pitch black
 
-/** 0 = daylight, 1 = pitch black. Falls through late dusk and lifts just before dawn. */
+/** 0 = daylight, 1 = deep night. Falls through late dusk and lifts just before dawn. */
 export function getDarkness({ dayTime, dayPhase }: WorldSnapshot): number {
   if (dayPhase === 'dusk') return Math.max(0, Math.min(1, (dayTime - 0.66) / 0.06));
   if (dayPhase === 'night') return Math.min(1, (1 - dayTime) / 0.02);
@@ -38,18 +39,25 @@ export function isInLight(snap: WorldSnapshot, x: number, y: number): boolean {
   );
 }
 
-/** Whether something standing at this world position can be seen right now. */
-export function isVisible(snap: WorldSnapshot, x: number, y: number): boolean {
-  if (getDarkness(snap) < 0.85) return true;
-  return getLights(snap).some((l) => Math.hypot(l.x - x, l.y - y) < l.r * 0.9);
+/**
+ * How clearly a creature at this world position shows, 0 = not at all .. 1. Moonlight is enough to make out
+ * the land, but whatever moves on it only shows near a fire.
+ */
+export function getVisibility(snap: WorldSnapshot, x: number, y: number): number {
+  const darkness = getDarkness(snap);
+  if (darkness === 0) return 1;
+  const lit = Math.max(0, ...getLights(snap).map((l) => (1 - Math.hypot(l.x - x, l.y - y) / l.r) / 0.2));
+  return 1 - darkness * (1 - Math.min(1, lit));
 }
 
-/** Repaints the canvas as black with a soft, warm hole around each light (given in canvas pixels). */
+export const isVisible = (snap: WorldSnapshot, x: number, y: number) => getVisibility(snap, x, y) > 0.4;
+
+/** Repaints the canvas as moonlit night with a soft, warm hole around each light (given in canvas pixels). */
 export function paintDarkness(g: CanvasRenderingContext2D, darkness: number, lights: Light[]) {
   const { width, height } = g.canvas;
   g.globalCompositeOperation = 'source-over';
   g.clearRect(0, 0, width, height);
-  g.fillStyle = `rgba(0,0,0,${darkness})`;
+  g.fillStyle = `rgba(9,15,38,${MOONLIT_NIGHT * darkness})`;
   g.fillRect(0, 0, width, height);
 
   const glow = (l: Light, stops: [number, string][]) => {

@@ -1,9 +1,12 @@
 import React, { useState } from 'react';
-import { Hammer, ShoppingBag, Store, Bot, Map, Wrench, Crown, ArrowLeftRight } from 'lucide-react';
+import { Dumbbell, Hammer, ShoppingBag, Store, Bot, Map, Wrench, Crown, ArrowLeftRight, Zap } from 'lucide-react';
 import type {
+  AbilityDef,
+  AbilityId,
   AutoFarmConfig,
   AutoFarmTarget,
   CharacterState,
+  CharacterStats,
   InventoryItem,
   IslandDef,
   ItemDef,
@@ -11,16 +14,22 @@ import type {
   P2PTradeOffer,
   RecipeDef,
   ShopPackage,
+  StatDef,
   TraitDef,
 } from '../../../shared/src/types';
 import { isHotbarItem, slotHolds, type HotbarSlots } from './Hotbar';
 import { ItemIcon } from './ItemIcon';
+import type { AbilitySlots } from './AbilityBar';
+import { AbilityPanel, type AbilityAdds } from './AbilityPanel';
 import { AutoFarmPanel } from './AutoFarmPanel';
 import { GameWindow } from './GameWindow';
+import { StatsPanel } from './StatsPanel';
 
-export type PanelId = 'bag' | 'craft' | 'autofarm' | 'market' | 'shop' | 'islands';
+export type PanelId = 'stats' | 'abilities' | 'bag' | 'craft' | 'autofarm' | 'market' | 'shop' | 'islands';
 
 const WINDOWS: Record<PanelId, { Icon: typeof Hammer; width: number; defaultX: number }> = {
+  stats: { Icon: Dumbbell, width: 480, defaultX: 0.42 },
+  abilities: { Icon: Zap, width: 700, defaultX: 0.5 },
   bag: { Icon: ShoppingBag, width: 600, defaultX: 0.97 },
   craft: { Icon: Hammer, width: 560, defaultX: 0.03 },
   autofarm: { Icon: Bot, width: 640, defaultX: 0.1 },
@@ -41,11 +50,19 @@ interface PanelsProps {
   recipes: RecipeDef[];
   islands: IslandDef[];
   autoFarmTargets: AutoFarmTarget[];
+  stats: StatDef[];
+  abilities: AbilityDef[];
+  abilitySlots: AbilitySlots;
   marketListings: MarketListing[];
   tradeOffers: P2PTradeOffer[];
   shopState: { packages: ShopPackage[]; testPurchases: boolean; purchasedOneTime: string[]; unlockedSkins: string[] } | null;
   hotbarSlots: HotbarSlots;
   onAssignHotbar: (index: number, item: InventoryItem | null) => void;
+  onAllocateStats: (adds: CharacterStats) => Promise<boolean>;
+  onResetStats: () => void;
+  onAssignAbility: (index: number, id: AbilityId | null) => void;
+  onLearnAbilities: (adds: AbilityAdds) => Promise<boolean>;
+  onResetAbilities: () => void;
   onEquip: (uid: string) => void;
   onUse: (uid: string) => void;
   onRepair: (uid: string) => void;
@@ -82,6 +99,8 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
 
   const { Icon, width, defaultX } = WINDOWS[activePanel];
   const titles: Record<PanelId, string> = {
+    stats: `สเตตัส (Lv.${character.level})`,
+    abilities: 'สกิล',
     bag: `กระเป๋า & อุปกรณ์ (${inventory.length}/${character.bagSlots})`,
     craft: `โต๊ะคราฟต์สืบทอด Trait (Craft Lv.${character.skills.craft.level})`,
     autofarm: 'ตั้งค่า Auto-Farm',
@@ -125,6 +144,21 @@ export const GamePanels: React.FC<PanelsProps> = (props) => {
       onFocus={props.onFocus}
       onClose={onClose}
     >
+          {activePanel === 'stats' && (
+            <StatsPanel character={character} stats={props.stats} onAllocate={props.onAllocateStats} onReset={props.onResetStats} />
+          )}
+
+          {activePanel === 'abilities' && (
+            <AbilityPanel
+              character={character}
+              abilities={props.abilities}
+              slots={props.abilitySlots}
+              onAssign={props.onAssignAbility}
+              onLearn={props.onLearnAbilities}
+              onReset={props.onResetAbilities}
+            />
+          )}
+
           {/* === INVENTORY PANEL === */}
           {activePanel === 'bag' && (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

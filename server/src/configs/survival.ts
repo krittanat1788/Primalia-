@@ -7,7 +7,7 @@ export const TORCH_LIGHT = 200;
 // Night lasts about 50 seconds: long enough to be fatal, short enough to survive one mistake
 export const DARK_GRACE_SECONDS = 7;
 export const DARK_HIT_EVERY_SECONDS = 5;
-export const DARK_HIT_PCT = 0.2; // of max HP
+export const DARK_HIT_PCT = 0.1; // of max HP
 
 // Per 6-second hunger tick, so an empty stomach takes about two minutes to knock someone out
 export const STARVE_HIT_PCT = 0.05; // of max HP

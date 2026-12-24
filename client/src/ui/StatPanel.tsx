@@ -1,5 +1,5 @@
 import React from 'react';
-import { Crown, LogOut } from 'lucide-react';
+import { Crown, Dumbbell, LogOut, Zap } from 'lucide-react';
 import type { CharacterState } from '../../../shared/src/types';
 import { FACE } from './Minimap';
 
@@ -56,13 +56,34 @@ const InkBar: React.FC<InkBarProps> = ({ label, value, max, color, big, warnBelo
   );
 };
 
+interface PointsButtonProps {
+  Icon: typeof Zap;
+  label: string;
+  points: number; // waiting to be spent
+  onClick: () => void;
+}
+
+const PointsButton: React.FC<PointsButtonProps> = ({ Icon, label, points, onClick }) => (
+  <button
+    onClick={onClick}
+    className={`flex items-center justify-center gap-1.5 rounded-lg py-1 text-[11px] font-bold ${
+      points > 0 ? 'bg-amber-700 hover:bg-amber-600 text-white' : 'dst-button text-stone-300'
+    }`}
+  >
+    <Icon className="w-3.5 h-3.5" />
+    {points > 0 ? `${label} +${points}` : label}
+  </button>
+);
+
 interface StatPanelProps {
   character: CharacterState;
   isVip: boolean;
+  onOpenStats: () => void;
+  onOpenAbilities: () => void;
   onLogout: () => void;
 }
 
-export const StatPanel: React.FC<StatPanelProps> = ({ character: c, isVip, onLogout }) => (
+export const StatPanel: React.FC<StatPanelProps> = ({ character: c, isVip, onOpenStats, onOpenAbilities, onLogout }) => (
   <div className="pointer-events-auto dst-panel rounded-xl px-3.5 py-3 w-[292px]">
     <div className="flex items-center gap-3">
       <Portrait skin={c.skin} level={c.level} />
@@ -87,10 +108,11 @@ export const StatPanel: React.FC<StatPanelProps> = ({ character: c, isVip, onLog
     </div>
     <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 mt-3">
       <InkBar label="ความหิว" value={c.hunger} max={c.maxHunger} color="#a8641c" warnBelow={0.2} />
+      <InkBar label="Energy" value={c.energy} max={c.maxEnergy} color="#8a6d1f" />
       <InkBar label="แรง Auto" value={c.fatigue} max={c.maxFatigue} color="#55703f" />
-      <div className="col-span-2">
-        <InkBar label="EXP" value={c.exp} max={c.nextLevelExp} color="#3f6a80" />
-      </div>
+      <InkBar label="EXP" value={c.exp} max={c.nextLevelExp} color="#3f6a80" />
+      <PointsButton Icon={Dumbbell} label="สเตตัส" points={c.statPoints} onClick={onOpenStats} />
+      <PointsButton Icon={Zap} label="สกิล" points={c.abilityPoints} onClick={onOpenAbilities} />
     </div>
   </div>
 );

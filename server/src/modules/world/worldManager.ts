@@ -4,10 +4,23 @@ import { db } from '../../db/database.js';
 import { ISLANDS } from '../../configs/islands.js';
 import { ITEMS } from '../../configs/items.js';
 import {
+  ABILITIES,
+  ABILITY_POINTS_PER_LEVEL,
+  DASH_DODGE_MS,
+  DASH_SPEED,
+  RECOVER_TICKS,
+  SMASH_REACH,
+  SWEEP_POWER,
+  SWEEP_REACH,
+  WHIRL_REACH,
+} from '../../configs/abilities.js';
+import { bareStats, STAT_POINTS_PER_LEVEL } from '../../configs/stats.js';
+import {
   GRUDGE_MS,
   MAX_HUNTERS,
   MOBS,
   MOB_LEASH,
+  MOB_MIN_HIT,
   MOB_REACH,
   NOTICE_MS,
   type MobDef,
@@ -26,8 +39,12 @@ import { addItemToInventory, addSkillExp, equipItem, useConsumableItem } from '.
 import { Exploration } from './exploration.js';
 import { LAND, type Point } from './landNav.js';
 import type {
+  AbilityCooldowns,
+  AbilityId,
+  AbilityLevels,
   AutoFarmConfig,
   CharacterState,
+  CharacterStats,
   DayPhase,
   FloatingTextEvent,
   ItemTrait,
@@ -89,6 +106,9 @@ interface OnlinePlayer {
   islandId: string;
   name: string;
   level: number;
+  stats: CharacterStats;
+  walkSpeed: number; // pixels per second
+  actionRate: number; // 1 = the normal pace of hitting and gathering
   skin: string;
   x: number;
   y: number;
@@ -117,6 +137,11 @@ interface OnlinePlayer {
   exploration: Exploration | null; // of the island they are on; loaded on the first tick there
   lastHungerTick: number;
   lastSaveAt: number;
+  abilities: AbilityLevels;
+  effects: Map<AbilityId, { until: number; amount: number }>; // abilities working on them
+  recoverTicks: number; // seconds of healing still to come
+  dash: { dx: number; dy: number; left: number } | null; // direction, and pixels to go
+  facing: number; // the way they last moved or hit
   safeUntil: number; // mobs leave them alone while the game is still loading
 }
 
@@ -129,6 +154,11 @@ const LOADING_GRACE_MS = 4000;
 const SIGHT_BY_DAY = 650; // about half a screen
 const SIGHT_BY_FIRE = 230;
 
+const paceOf = (c: CharacterState) => ({
+  walkSpeed: WALK_SPEED * (1 + c.moveSpeedPct / 100),
+  actionRate: 1 + c.attackSpeedPct / 100,
+});
+
 // Whole pixels would make a slow walk uneven
 const tenth = (n: number) => Math.round(n * 10) / 10;
 
@@ -138,6 +168,7 @@ export class WorldManager {
   private players = new Map<string, OnlinePlayer>(); // characterId -> OnlinePlayer
   private socketToChar = new Map<string, string>();
   private startTime = Date.now();
+  private readyAt = new Map<string, Partial<Record<AbilityId, number>>>(); // by character, so reconnecting skips no wait
   private tickHandle: NodeJS.Timeout | null = null;
   private tickCounter = 0;
   private lastTickAt = Date.now();
@@ -360,6 +391,8 @@ export class WorldManager {
       islandId: runtime.islandId,
       name: char.name,
       level: char.level,
+      stats: char.stats,
+      ...paceOf(char),
       skin: char.skin,
       ...LAND[runtime.islandId].nearestWalkable({ x: char.x, y: char.y }), // the land may have changed since
       targetX: null,
@@ -387,6 +420,11 @@ export class WorldManager {
       exploration: null,
       lastHungerTick: Date.now(),
       lastSaveAt: Date.now(),
+      abilities: char.abilities,
+      effects: new Map(),
+      recoverTicks: 0,
+      dash: null,
+      facing: 0,
       safeUntil: Date.now() + LOADING_GRACE_MS,
     };
 
@@ -420,6 +458,9 @@ export class WorldManager {
     if (!p) return;
     const fresh = getCharacterState(characterId);
     p.level = fresh.level;
+    p.stats = fresh.stats;
+    p.abilities = fresh.abilities;
+    Object.assign(p, paceOf(fresh));
     p.skin = fresh.skin;
     p.hp = fresh.hp;
     p.maxHp = fresh.maxHp;
@@ -476,6 +517,7 @@ export class WorldManager {
       p.autoAnchor = { x: spawnX, y: spawnY };
       p.targetX = null;
       p.targetY = null;
+      p.dash = null;
       p.attackOrder = null;
       if (targetIslandId === 'home') {
         p.autoFarm.enabled = false;
@@ -580,19 +622,115 @@ export class WorldManager {
     p.targetX = null;
     p.targetY = null;
     // Clicking fast stays quicker than letting one click repeat
-    if (now - p.lastActionAt < (order.repeat ? 700 : 450)) return;
+    if (now - p.lastActionAt < (order.repeat ? 700 : 450) / p.actionRate) return;
     if (!order.repeat) p.attackOrder = null;
     if (mob) this.hitMob(p, mob, false);
     else if (node) this.hitResource(p, node, false);
   }
 
-  private hitResource(p: OnlinePlayer, node: InternalResource, isAuto: boolean) {
+  public getCooldowns(characterId: string): AbilityCooldowns {
+    const p = this.players.get(characterId);
+    const now = Date.now();
+    const out: AbilityCooldowns = {};
+    for (const [id, at] of Object.entries(this.readyAt.get(characterId) ?? {}) as [AbilityId, number][]) {
+      if (p && at > now) out[id] = { left: at - now, total: this.abilityLevel(p, id)?.cooldownMs ?? at - now };
+    }
+    return out;
+  }
+
+  /** The numbers of an ability at the level this player has, if learned. */
+  private abilityLevel(p: OnlinePlayer, id: AbilityId) {
+    return ABILITIES[id].levels[p.abilities[id] - 1];
+  }
+
+  /** How strongly an ability is working on this player right now, 0 = not at all. */
+  private effect(p: OnlinePlayer, id: AbilityId, now: number): number {
+    const e = p.effects.get(id);
+    return e && now < e.until ? e.amount : 0;
+  }
+
+  public useAbility(characterId: string, id: string) {
+    const p = this.players.get(characterId);
+    const runtime = p && this.islands.get(p.roomKey);
+    if (!p || !runtime || !Object.hasOwn(ABILITIES, id)) return;
+    const def = ABILITIES[id as AbilityId];
+    const level = this.abilityLevel(p, def.id);
+    if (!level) throw new Error('ยังไม่ได้เรียนสกิลนี้');
+    if (def.passive) return;
+
+    const now = Date.now();
+    const readyAt = this.readyAt.get(characterId) ?? {};
+    if (now < (readyAt[def.id] ?? 0)) return;
+    const { energySavePct } = computeDerivedStats(p.level, p.stats, getInventory(characterId));
+    const cost = Math.ceil(def.energy * (1 - energySavePct / 100));
+    if (p.energy < cost) throw new Error('Energy ไม่พอ กินอาหารหรือพักใกล้กองไฟ');
+
+    const cast = this.prepareAbility(p, runtime, def.id, level.amount, now);
+    p.energy -= cost;
+    this.readyAt.set(characterId, { ...readyAt, [def.id]: now + level.cooldownMs });
+    if (level.seconds) p.effects.set(def.id, { until: now + level.seconds * 1000, amount: level.amount });
+    cast();
+    this.emitAction(p.roomKey, {
+      actorType: 'player',
+      actorId: characterId,
+      targetX: p.x + Math.cos(p.facing) * 50, // cast() turned them to what they hit
+      targetY: p.y + Math.sin(p.facing) * 50,
+      kind: 'ability',
+      ability: def.id,
+    });
+    this.io.to(p.socketId).emit('ability:cooldowns', this.getCooldowns(characterId));
+    this.pushPlayerUpdate(p);
+  }
+
+  /** Finds what an ability would hit, and returns what it then does. Throws when there is nothing in reach. */
+  private prepareAbility(p: OnlinePlayer, runtime: IslandRuntime, id: AbilityId, amount: number, now: number): () => void {
+    const inReach = <T extends Point>(list: Iterable<T>, reach: number, ok: (t: T) => boolean) =>
+      Array.from(list)
+        .filter((t) => ok(t) && Math.hypot(t.x - p.x, t.y - p.y) <= reach)
+        .sort((a, b) => Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y));
+    const { dayPhase } = this.getDayState();
+    const mobsWithin = (reach: number) => inReach(runtime.mobs.values(), reach, (m) => !m.dead && !(m.isNightMob && dayPhase !== 'night'));
+
+    switch (id) {
+      case 'smash': {
+        const near = mobsWithin(SMASH_REACH);
+        // The one that was clicked, then one that is attacking, then simply the nearest
+        const mob = near.find((m) => m.id === p.attackOrder?.targetId) ?? near.find((m) => m.targetPlayerId === p.characterId) ?? near[0];
+        if (!mob) throw new Error('ไม่มีมอนสเตอร์ในระยะ');
+        return () => this.hitMob(p, mob, false, amount);
+      }
+      case 'whirl': {
+        const near = mobsWithin(WHIRL_REACH);
+        if (near.length === 0) throw new Error('ไม่มีมอนสเตอร์ในระยะ');
+        return () => near.forEach((mob) => this.hitMob(p, mob, false, amount));
+      }
+      case 'sweep': {
+        const near = inReach(runtime.resources.values(), SWEEP_REACH, (r) => !r.depleted).slice(0, amount);
+        if (near.length === 0) throw new Error('ไม่มีทรัพยากรในระยะ');
+        return () => near.forEach((node) => this.hitResource(p, node, false, SWEEP_POWER));
+      }
+      case 'recover':
+        return () => {
+          p.recoverTicks = RECOVER_TICKS;
+        };
+      case 'dash':
+        return () => {
+          p.dash = { dx: Math.cos(p.facing), dy: Math.sin(p.facing), left: amount };
+          p.effects.set('dash', { until: now + DASH_DODGE_MS, amount: 1 });
+        };
+      default:
+        return () => {}; // works through effect() for as long as it lasts
+    }
+  }
+
+  private hitResource(p: OnlinePlayer, node: InternalResource, isAuto: boolean, power = 1) {
     const now = Date.now();
     p.lastActionAt = now;
+    p.facing = Math.atan2(node.y - p.y, node.x - p.x);
 
     const inv = getInventory(p.characterId);
-    const { gatherPower } = computeDerivedStats(p.level, inv);
-    const dmg = Math.max(8, gatherPower + Math.floor(Math.random() * 6));
+    const { gatherPower, extraYieldPct } = computeDerivedStats(p.level, p.stats, inv);
+    const dmg = Math.max(8, Math.round((gatherPower + Math.floor(Math.random() * 6)) * power));
     node.hp -= dmg;
     const runtime = this.islands.get(p.roomKey);
     if (runtime) runtime.resourcesChanged = true;
@@ -616,14 +754,14 @@ export class WorldManager {
 
       // Roll trait chance
       const traits: ItemTrait[] = [];
-      const traitChance = isAuto ? 0.22 : 0.42;
+      const traitChance = (isAuto ? 0.22 : 0.42) + (this.abilityLevel(p, 'keenEye')?.amount ?? 0);
       if (node.traitPool.length > 0 && Math.random() < traitChance) {
         const traitId = node.traitPool[Math.floor(Math.random() * node.traitPool.length)];
         const tier = p.islandId === 'wildwood' && Math.random() < 0.35 ? 2 : 1;
         traits.push({ traitId, tier });
       }
 
-      const qty = Math.random() < 0.35 ? 2 : 1;
+      const qty = Math.random() < 0.35 + extraYieldPct / 100 ? 2 : 1;
       const added = addItemToInventory(p.characterId, node.dropItemId, qty, traits, false);
       const itemName = ITEMS[node.dropItemId]?.nameTh || node.dropItemId;
 
@@ -644,14 +782,15 @@ export class WorldManager {
     }
   }
 
-  private hitMob(p: OnlinePlayer, mob: InternalMob, isAuto: boolean) {
+  private hitMob(p: OnlinePlayer, mob: InternalMob, isAuto: boolean, power = 1) {
     const now = Date.now();
     p.lastActionAt = now;
+    p.facing = Math.atan2(mob.y - p.y, mob.x - p.x);
 
     const inv = getInventory(p.characterId);
-    const { atk } = computeDerivedStats(p.level, inv);
+    const { atk } = computeDerivedStats(p.level, p.stats, inv);
     const crit = Math.random() < 0.18;
-    const dmg = Math.max(5, Math.round((atk + Math.floor(Math.random() * 6)) * (crit ? 1.5 : 1)));
+    const dmg = Math.max(5, Math.round((atk + Math.floor(Math.random() * 6)) * (crit ? 1.5 : 1) * power));
     mob.hp -= dmg;
     if (mob.targetPlayerId === null) mob.lastAttackAt = now - MOBS[mob.defId].attackEveryMs + 500; // surprised
     mob.targetPlayerId = p.characterId;
@@ -684,12 +823,13 @@ export class WorldManager {
         this.grantPlayerExpAndShells(p, expBonus, shells);
         addSkillExp(p.characterId, 'combat', mobDef.expReward);
 
+        const traitChance = (isAuto ? 0.25 : 0.45) + (this.abilityLevel(p, 'keenEye')?.amount ?? 0);
         let bagFull = false;
         for (const drop of mobDef.drops) {
           if (Math.random() <= drop.chance) {
             const qty = drop.minQty + Math.floor(Math.random() * (drop.maxQty - drop.minQty + 1));
             const traits: ItemTrait[] = [];
-            if (drop.traitPool && drop.traitPool.length > 0 && Math.random() < (isAuto ? 0.25 : 0.45)) {
+            if (drop.traitPool && drop.traitPool.length > 0 && Math.random() < traitChance) {
               const traitId = drop.traitPool[Math.floor(Math.random() * drop.traitPool.length)];
               traits.push({ traitId, tier: mobDef.level >= 12 ? 2 : 1 });
             }
@@ -712,8 +852,13 @@ export class WorldManager {
 
   private mobAttack(mob: InternalMob, p: OnlinePlayer, now: number) {
     mob.lastAttackAt = now;
-    const { def } = computeDerivedStats(p.level, getInventory(p.characterId));
-    const taken = Math.max(2, MOBS[mob.defId].atk - Math.floor(def * 0.7));
+    if (this.effect(p, 'dash', now)) {
+      this.emitFloatingText(p.socketId, p.x, p.y - 44, 'หลบได้!', '#7dd3fc');
+      return;
+    }
+    const { def } = computeDerivedStats(p.level, p.stats, getInventory(p.characterId));
+    const { atk } = MOBS[mob.defId];
+    const taken = Math.max(Math.ceil(atk * MOB_MIN_HIT), atk - Math.floor(def * 0.7));
     this.degradeEquipment(p.characterId, 'armor');
     this.emitAction(p.roomKey, {
       actorType: 'mob',
@@ -724,7 +869,7 @@ export class WorldManager {
       targetY: p.y,
       kind: 'attack',
     });
-    this.hurtPlayer(p, taken);
+    this.hurtPlayer(p, Math.max(1, Math.round(taken * (1 - this.effect(p, 'guard', now)))));
   }
 
   /** Animals and shadows alike keep out of the light of a fire; a torch does not stop them. */
@@ -876,6 +1021,9 @@ export class WorldManager {
       p.attackOrder = null;
       p.autoFarm.enabled = false;
       p.darkSeconds = 0;
+      p.dash = null;
+      p.effects.clear();
+      p.recoverTicks = 0;
       for (const m of this.islands.get(p.roomKey)?.mobs.values() ?? []) {
         if (m.targetPlayerId === p.characterId) this.giveUp(m);
       }
@@ -962,34 +1110,30 @@ export class WorldManager {
   }
 
   private grantPlayerExpAndShells(p: OnlinePlayer, expGain: number, shellsGain: number) {
-    const row = db.prepare('SELECT level, exp, max_hp FROM characters WHERE id = ?').get(p.characterId) as {
+    const row = db.prepare('SELECT level, exp FROM characters WHERE id = ?').get(p.characterId) as {
       level: number;
       exp: number;
-      max_hp: number;
     };
     let level = row.level;
     let exp = row.exp + expGain;
-    let maxHp = row.max_hp;
-    let leveledUp = false;
+    const before = level;
 
     while (exp >= expForNextLevel(level)) {
       exp -= expForNextLevel(level);
       level += 1;
-      maxHp += 15;
-      leveledUp = true;
     }
 
     p.level = level;
-    p.maxHp = maxHp;
-    if (leveledUp) {
-      p.hp = maxHp;
-      this.emitFloatingText(p.socketId, p.x, p.y - 64, `LEVEL UP! Lv.${level}`, '#fbbf24');
+    p.maxHp = bareStats(level, p.stats).maxHp;
+    if (level > before) {
+      p.hp = p.maxHp;
+      this.emitFloatingText(p.socketId, p.x, p.y - 64, `LEVEL UP! Lv.${level} (+${(level - before) * STAT_POINTS_PER_LEVEL} สเตตัส +${(level - before) * ABILITY_POINTS_PER_LEVEL} สกิล)`, '#fbbf24');
     }
 
     db.prepare('UPDATE characters SET level = ?, exp = ?, max_hp = ?, hp = ?, shells = shells + ? WHERE id = ?').run(
       level,
       exp,
-      maxHp,
+      p.maxHp,
       p.hp,
       shellsGain,
       p.characterId
@@ -1035,6 +1179,7 @@ export class WorldManager {
           skin: p.skin,
           torch: p.torch,
           autoFarming: p.autoFarm.enabled,
+          effects: Array.from(p.effects.keys()).filter((id) => this.effect(p, id, this.lastTickAt) > 0),
         });
       }
     }
@@ -1138,7 +1283,7 @@ export class WorldManager {
           p.energy = Math.min(p.maxEnergy, p.energy + 12);
         } else {
           p.hunger = Math.max(0, p.hunger - 1);
-          p.energy = Math.min(p.maxEnergy, p.energy + 3);
+          p.energy = Math.min(p.maxEnergy, p.energy + 6);
         }
         if (p.hunger <= 0 && !nearCamp && p.islandId !== 'home') {
           this.hurtPlayer(p, Math.ceil(p.maxHp * STARVE_HIT_PCT));
@@ -1151,6 +1296,7 @@ export class WorldManager {
         p.lastSecondTick = now;
         if (p.torch && dayPhase === 'night') this.burnTorch(p);
         this.tickDarkness(p, runtime, dayPhase);
+        if (p.recoverTicks > 0) this.tickRecovery(p);
       }
 
       // A clicked target comes before Auto-Farm's own choice
@@ -1168,7 +1314,10 @@ export class WorldManager {
         }
       }
 
-      this.walk(p, WALK_SPEED * seconds);
+      const from = { x: p.x, y: p.y };
+      if (p.dash) this.tickDash(p, DASH_SPEED * seconds);
+      else this.walk(p, p.walkSpeed * (1 + this.effect(p, 'windrun', now)) * seconds);
+      if (p.x !== from.x || p.y !== from.y) p.facing = Math.atan2(p.y - from.y, p.x - from.x);
 
       if (this.tickCounter % 5 === 0) this.explore(p, runtime, dayPhase);
 
@@ -1190,6 +1339,37 @@ export class WorldManager {
         this.io.to(runtime.roomKey).emit('world:update', update);
       }
     }
+  }
+
+  private tickDash(p: OnlinePlayer, stride: number) {
+    const dash = p.dash!;
+    const nav = LAND[p.islandId];
+    // In short steps, so that nobody lands on the far side of a river
+    for (let left = Math.min(stride, dash.left); left > 0; left -= 12) {
+      const step = Math.min(12, left);
+      const next = { x: p.x + dash.dx * step, y: p.y + dash.dy * step };
+      if (!nav.isWalkable(next.x, next.y)) {
+        dash.left = 0;
+        break;
+      }
+      p.x = next.x;
+      p.y = next.y;
+      dash.left -= step;
+    }
+    if (dash.left <= 0) {
+      p.dash = null;
+      p.route = null; // it started somewhere else
+    }
+  }
+
+  private tickRecovery(p: OnlinePlayer) {
+    p.recoverTicks -= 1;
+    const amount = p.effects.get('recover')?.amount ?? 0;
+    const heal = Math.min(p.maxHp - p.hp, Math.round((p.maxHp * amount) / RECOVER_TICKS));
+    if (heal <= 0) return;
+    p.hp += heal;
+    this.emitFloatingText(p.socketId, p.x, p.y - 44, `+${heal}`, '#4ade80');
+    this.pushPlayerUpdate(p);
   }
 
   /** Walks this many pixels towards the target, round rivers and hills. */
@@ -1284,7 +1464,7 @@ export class WorldManager {
   private canStayOut(p: OnlinePlayer): boolean {
     const { dayTime } = this.getDayState();
     const msToNight = Math.max(0, NIGHT_AT - dayTime) * DAY_CYCLE_MS;
-    const msNeeded = (LAND[p.islandId].distanceToCamp(p) / WALK_SPEED) * 1000 + 3000;
+    const msNeeded = (LAND[p.islandId].distanceToCamp(p) / p.walkSpeed) * 1000 + 3000;
     if (msToNight > msNeeded) return true;
 
     if (!p.torch) this.lightSpareTorch(p);
@@ -1355,7 +1535,7 @@ export class WorldManager {
       if (Math.hypot(target.x - p.x, target.y - p.y) > (mob ? 85 : 80)) {
         p.targetX = target.x;
         p.targetY = target.y;
-      } else if (now - p.lastActionAt >= (mob ? 750 : 700)) {
+      } else if (now - p.lastActionAt >= (mob ? 750 : 700) / p.actionRate) {
         p.targetX = null;
         p.targetY = null;
         if (mob) this.hitMob(p, mob, true);

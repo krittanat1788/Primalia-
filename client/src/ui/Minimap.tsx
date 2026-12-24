@@ -166,9 +166,10 @@ export const Minimap: React.FC<MinimapProps> = ({ snapshot, explored, selfCharId
   const mapX = (x: number) => (x - left) * scale;
   const mapY = (y: number) => (y - top) * scale;
 
-  // Unexplored land and the dark hide everything but your own marker, so you can still find the way to a fire
+  // Unexplored land hides everything but your own marker, and the dark hides the mobs
   const isSelf = (m: Marker) => m.face?.ring === RING.self;
-  const markers = buildMarkers(snapshot, selfCharId, zoom).filter((m) => isSelf(m) || (fog?.isExplored(m.x, m.y) && isVisible(snapshot, m.x, m.y)));
+  const isMob = (m: Marker) => m.face?.ring === RING.mob || m.face?.ring === RING.night;
+  const markers = buildMarkers(snapshot, selfCharId, zoom).filter((m) => isSelf(m) || (fog?.isExplored(m.x, m.y) && (!isMob(m) || isVisible(snapshot, m.x, m.y))));
   // Topmost marker under the pointer
   const hovered = pointer
     ? [...markers].reverse().find((m) => Math.hypot(mapX(m.x) - pointer.x, mapY(m.y) - pointer.y) < m.size / 2 + 1)

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, getStoredToken, setStoredToken } from './api';
 import { WorldCanvas } from './game/WorldCanvas';
+import { AbilityBar, toTimers, useAbilitySlots, type AbilityTimers } from './ui/AbilityBar';
 import { AuthScreen } from './ui/AuthScreen';
 import { GamePanels, type PanelId } from './ui/GamePanels';
 import { hasAutoWork } from './ui/AutoFarmPanel';
@@ -25,6 +26,8 @@ import { Minimap } from './ui/Minimap';
 import { StatPanel } from './ui/StatPanel';
 import { SurvivalAlert } from './ui/SurvivalAlert';
 import type {
+  AbilityCooldowns,
+  AbilityDef,
   AutoFarmConfig,
   AutoFarmTarget,
   CharacterState,
@@ -39,6 +42,7 @@ import type {
   QuestProgress,
   RecipeDef,
   ShopPackage,
+  StatDef,
   TraitDef,
   WorldActionEvent,
   WorldSnapshot,
@@ -51,8 +55,9 @@ export function App() {
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [snapshot, setSnapshot] = useState<WorldSnapshot | null>(null);
   const [explored, setExplored] = useState<ExploredMap | null>(null);
-  const [floatingEvents, setFloatingEvents] = useState<FloatingTextEvent[]>([]);
-  const [actionEvents, setActionEvents] = useState<WorldActionEvent[]>([]);
+  // Hits and texts for the world to show; a queue, as one blow can land on many at once
+  const floatingQueue = useRef<FloatingTextEvent[]>([]);
+  const actionQueue = useRef<WorldActionEvent[]>([]);
 
   // Static data-driven configs from server
   const [items, setItems] = useState<ItemDef[]>([]);
@@ -60,6 +65,8 @@ export function App() {
   const [recipes, setRecipes] = useState<RecipeDef[]>([]);
   const [islands, setIslands] = useState<IslandDef[]>([]);
   const [autoFarmTargets, setAutoFarmTargets] = useState<AutoFarmTarget[]>([]);
+  const [stats, setStats] = useState<StatDef[]>([]);
+  const [abilities, setAbilities] = useState<AbilityDef[]>([]);
 
   // Dynamic panels
   const [openPanels, setOpenPanels] = useState<PanelId[]>([]); // open windows, front-most last
@@ -73,6 +80,7 @@ export function App() {
     unlockedSkins: string[];
   } | null>(null);
 
+  const [abilityTimers, setAbilityTimers] = useState<AbilityTimers>({});
   const [buildItemUid, setBuildItemUid] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
@@ -96,6 +104,7 @@ export function App() {
   const traitsMap = useMemo(() => Object.fromEntries(traits.map((t) => [t.id, t])), [traits]);
 
   const hotbar = useHotbar(character?.id, inventory, itemsMap);
+  const abilitySlots = useAbilitySlots(character, abilities);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -110,6 +119,8 @@ export function App() {
       recipes: RecipeDef[];
       islands: IslandDef[];
       autoFarmTargets: AutoFarmTarget[];
+      stats: StatDef[];
+      abilities: AbilityDef[];
     }>('/configs')
       .then((cfg) => {
         setItems(cfg.items);
@@ -117,6 +128,8 @@ export function App() {
         setRecipes(cfg.recipes);
         setIslands(cfg.islands);
         setAutoFarmTargets(cfg.autoFarmTargets);
+        setStats(cfg.stats);
+        setAbilities(cfg.abilities);
       })
       .catch(() => {});
   }, []);
@@ -165,11 +178,12 @@ export function App() {
         .catch(() => {});
     });
     socket.on('world:floatingText', (ev: FloatingTextEvent) => {
-      setFloatingEvents([ev]);
+      floatingQueue.current = [...floatingQueue.current.slice(-59), ev];
     });
     socket.on('world:action', (ev: WorldActionEvent) => {
-      setActionEvents([ev]);
+      actionQueue.current = [...actionQueue.current.slice(-59), ev];
     });
+    socket.on('ability:cooldowns', (cooldowns: AbilityCooldowns) => setAbilityTimers(toTimers(cooldowns)));
     socket.on('world:error', (msg: string) => showToast(msg));
     socket.on('session:replaced', () => setSessionReplaced(true));
     socket.on('chat:history', (msgs: ChatMessage[]) => setChatMessages(msgs));
@@ -308,8 +322,8 @@ export function App() {
       <WorldCanvas
         snapshot={snapshot}
         selfCharId={character.id}
-        floatingEvents={floatingEvents}
-        actionEvents={actionEvents}
+        floatingQueue={floatingQueue}
+        actionQueue={actionQueue}
         buildItemUid={buildItemUid}
         onMove={(x, y, direct) => socketRef.current?.emit('player:move', { x, y, direct })}
         onInteract={(targetType, targetId) =>
@@ -330,6 +344,8 @@ export function App() {
         <StatPanel
           character={character}
           isVip={isVip}
+          onOpenStats={() => togglePanel('stats')}
+          onOpenAbilities={() => togglePanel('abilities')}
           onLogout={() => {
             setStoredToken(null);
             setToken(null);
@@ -468,7 +484,15 @@ export function App() {
 
       {/* === HOTBAR + BOTTOM ACTION BAR === */}
       <div className="pointer-events-none fixed bottom-3 inset-x-0 z-20 flex flex-col items-center gap-2">
-      <div className="pointer-events-auto">
+      <div className="pointer-events-auto flex flex-wrap justify-center gap-2">
+        <AbilityBar
+          slots={abilitySlots.slots}
+          abilities={abilities}
+          character={character}
+          timers={abilityTimers}
+          onUse={(id) => socketRef.current?.emit('player:ability', { id })}
+          onEmpty={() => openPanel('abilities')}
+        />
         <Hotbar
           slots={hotbar.slots}
           inventory={inventory}
@@ -566,11 +590,55 @@ export function App() {
           recipes={recipes}
           islands={islands}
           autoFarmTargets={autoFarmTargets}
+          stats={stats}
+          abilities={abilities}
+          abilitySlots={abilitySlots.slots}
+          onAssignAbility={abilitySlots.assign}
           marketListings={marketListings}
           tradeOffers={tradeOffers}
           shopState={shopState}
           hotbarSlots={hotbar.slots}
           onAssignHotbar={hotbar.assign}
+          onAllocateStats={async (adds) => {
+            try {
+              const res = await apiRequest('/stats/allocate', { method: 'POST', body: JSON.stringify({ adds }) });
+              setCharacter(res.character);
+              showToast('อัปสเตตัสแล้ว!');
+              return true;
+            } catch (e: any) {
+              showToast(e.message);
+              return false;
+            }
+          }}
+          onResetStats={async () => {
+            try {
+              const res = await apiRequest('/stats/reset', { method: 'POST' });
+              setCharacter(res.character);
+              showToast(`ล้างแต้มแล้ว (-${res.cost} Shells)`);
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
+          onLearnAbilities={async (adds) => {
+            try {
+              const res = await apiRequest('/abilities/learn', { method: 'POST', body: JSON.stringify({ adds }) });
+              setCharacter(res.character);
+              showToast('อัปสกิลแล้ว!');
+              return true;
+            } catch (e: any) {
+              showToast(e.message);
+              return false;
+            }
+          }}
+          onResetAbilities={async () => {
+            try {
+              const res = await apiRequest('/abilities/reset', { method: 'POST' });
+              setCharacter(res.character);
+              showToast(`ล้างสกิลแล้ว (-${res.cost} Shells)`);
+            } catch (e: any) {
+              showToast(e.message);
+            }
+          }}
           onEquip={equipItem}
           onUse={consumeItem}
           onStartBuild={startBuild}

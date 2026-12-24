@@ -3,7 +3,9 @@ import jwt from 'jsonwebtoken';
 import { v4 as uuid } from 'uuid';
 import { db, runInTransaction } from '../../db/database.js';
 import { ITEMS } from '../../configs/items.js';
-import type { CharacterSkills, AutoFarmConfig, CharacterState, InventoryItem } from '../../../../shared/src/types.js';
+import { abilityResetCost, freeAbilityPoints, NO_ABILITIES } from '../../configs/abilities.js';
+import { bareStats, freePoints, NO_STATS, resetCost } from '../../configs/stats.js';
+import type { AbilityLevels, CharacterSkills, AutoFarmConfig, CharacterState, CharacterStats, InventoryItem } from '../../../../shared/src/types.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'wildveil-dev-secret-change-in-prod';
 
@@ -161,10 +163,10 @@ export function getInventory(characterId: string): InventoryItem[] {
   }));
 }
 
-export function computeDerivedStats(level: number, inventory: InventoryItem[]) {
-  let atk = 8 + level * 2;
-  let def = 2 + Math.floor(level * 0.8);
-  let gatherPower = 8 + level;
+export function computeDerivedStats(level: number, stats: CharacterStats, inventory: InventoryItem[]) {
+  const bare = bareStats(level, stats);
+  let { atk, def, gatherPower } = bare;
+  let energySavePct = 0;
 
   for (const item of inventory) {
     if (!item.equippedSlot) continue;
@@ -177,6 +179,7 @@ export function computeDerivedStats(level: number, inventory: InventoryItem[]) {
     let itemGather = defItem.baseStats.gatherPower ?? 0;
 
     for (const tr of item.traits) {
+      if (tr.traitId === 'light') energySavePct += 15 * tr.tier;
       if (tr.traitId === 'sharp') itemAtk = Math.round(itemAtk * (1 + 0.08 * tr.tier));
       if (tr.traitId === 'sturdy') itemDef = Math.round(itemDef * (1 + 0.1 * tr.tier));
       if (tr.traitId === 'bountiful') itemGather = Math.round(itemGather * (1 + 0.15 * tr.tier));
@@ -187,7 +190,7 @@ export function computeDerivedStats(level: number, inventory: InventoryItem[]) {
     gatherPower += itemGather;
   }
 
-  return { atk, def, gatherPower };
+  return { ...bare, atk, def, gatherPower, energySavePct: Math.min(60, energySavePct) };
 }
 
 export function getCharacterState(characterId: string): CharacterState {
@@ -203,7 +206,9 @@ export function getCharacterState(characterId: string): CharacterState {
   if (!row) throw new Error('Character not found');
 
   const inventory = getInventory(characterId);
-  const { atk, def } = computeDerivedStats(row.level, inventory);
+  const stats: CharacterStats = { ...NO_STATS, ...JSON.parse(row.stats_json) };
+  const abilities: AbilityLevels = { ...NO_ABILITIES, ...JSON.parse(row.abilities_json) };
+  const derived = computeDerivedStats(row.level, stats, inventory);
   const isVip = Boolean(row.vip_expire_at && row.vip_expire_at > Date.now());
   const maxFatigue = isVip ? 160 : 100;
 
@@ -219,16 +224,20 @@ export function getCharacterState(characterId: string): CharacterState {
     vipExpireAt: row.vip_expire_at ?? null,
     bagSlots: row.bag_slots,
     skin: row.skin,
-    hp: row.hp,
-    maxHp: row.max_hp,
+    hp: Math.min(row.hp, derived.maxHp),
     energy: row.energy,
     maxEnergy: row.max_energy,
     hunger: row.hunger,
     maxHunger: row.max_hunger,
     fatigue: Math.min(row.fatigue, maxFatigue),
     maxFatigue,
-    atk,
-    def,
+    ...derived,
+    stats,
+    statPoints: freePoints(row.level, stats),
+    statResetCost: resetCost(row.level),
+    abilities,
+    abilityPoints: freeAbilityPoints(row.level, abilities),
+    abilityResetCost: abilityResetCost(row.level),
     islandId: row.island_id,
     x: row.x,
     y: row.y,
