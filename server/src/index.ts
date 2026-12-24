@@ -324,8 +324,8 @@ io.on('connection', (socket) => {
   socket.emit('world:snapshot', snapshot);
   socket.emit('chat:history', recentChat);
 
-  on('player:move', ({ x, y }: { x: number; y: number }) => {
-    world.setMoveTarget(auth.characterId, Number(x), Number(y));
+  on('player:move', ({ x, y, direct }: { x: number; y: number; direct?: boolean }) => {
+    world.setMoveTarget(auth.characterId, Number(x), Number(y), direct === true);
   });
 
   on('player:interact', ({ targetType, targetId, repeat }: { targetType: 'resource' | 'mob'; targetId: string; repeat?: boolean }) => {

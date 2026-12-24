@@ -1,5 +1,6 @@
 import * as PIXI from 'pixi.js';
 import type { IslandDef } from '../../../shared/src/types';
+import { drawBridge, drawHill, drawRivers } from './islandTerrain';
 
 export const SEA_COLOR = 0x2c4a4c;
 export const GROUND_INSET = 75; // width of the beach
@@ -24,7 +25,7 @@ export function insetCoast({ coast }: IslandDef, d: number, ripple = 0): number[
   return out;
 }
 
-/** Sea, surf, beach and ground of one island, in world coordinates. The open sea is the canvas background. */
+/** Sea, surf, beach, ground, rivers and bridges of one island, in world coordinates. The open sea is the canvas background. */
 export function drawIsland(island: IslandDef, groundTex: PIXI.Texture | null): PIXI.Container {
   const layer = new PIXI.Container();
 
@@ -50,6 +51,7 @@ export function drawIsland(island: IslandDef, groundTex: PIXI.Texture | null): P
     layer.addChild(tiling, mask);
   }
   layer.addChild(new PIXI.Graphics().poly(inland).stroke({ color: INK, width: 5, alpha: 0.7 }));
+  layer.addChild(drawRivers(island), ...island.bridges.map(drawBridge));
 
   // Short ink strokes for waves, scattered round the shore
   const waves = new PIXI.Graphics();
@@ -66,3 +68,7 @@ export function drawIsland(island: IslandDef, groundTex: PIXI.Texture | null): P
   layer.addChild(waves);
   return layer;
 }
+
+/** The hills stand among the players and trees, so each is a thing of its own to be sorted by depth. */
+export const drawHills = ({ hills, biome }: IslandDef, groundTex: PIXI.Texture | null): PIXI.Container[] =>
+  hills.map((h) => drawHill(h, biome, FALLBACK_GROUND[biome], groundTex));

@@ -13,7 +13,7 @@ import {
 } from './dstSprites';
 import { RiggedCutout } from './cutoutRig';
 import { getDarkness, getLights, isVisible, paintDarkness } from './nightLight';
-import { drawIsland, SEA_COLOR } from './islandGround';
+import { drawHills, drawIsland, SEA_COLOR } from './islandGround';
 
 const TURN_SECONDS = 0.2;
 const FREE_HAND = { u: 0.31, v: 0.76 }; // same spot in all three player drawings
@@ -34,7 +34,7 @@ interface WorldCanvasProps {
   floatingEvents: FloatingTextEvent[];
   actionEvents: WorldActionEvent[];
   buildItemUid: string | null;
-  onMove: (x: number, y: number) => void;
+  onMove: (x: number, y: number, direct?: boolean) => void; // direct: steer that way, without finding a way round
   onInteract: (targetType: 'resource' | 'mob', targetId: string) => void;
   onBuildAt: (x: number, y: number) => void;
 }
@@ -274,9 +274,13 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         callbacksRef.current.onMove(worldX, worldY);
       });
 
+      let hills: PIXI.Container[] = [];
       const drawGround = (snap: WorldSnapshot) => {
-        for (const old of groundContainer.removeChildren()) old.destroy({ children: true });
-        groundContainer.addChild(drawIsland(snap.island, getGroundTexture(snap.island.biome)));
+        for (const old of [...groundContainer.removeChildren(), ...hills]) old.destroy({ children: true });
+        const groundTex = getGroundTexture(snap.island.biome);
+        groundContainer.addChild(drawIsland(snap.island, groundTex));
+        hills = drawHills(snap.island, groundTex);
+        if (hills.length > 0) entitiesLayer.addChild(...hills);
       };
 
       // A wide island holds far more than one screen of things, so skip what nobody can see
@@ -442,7 +446,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
           if (dx !== 0 || dy !== 0) {
             lastWasdSend = now;
             const len = Math.hypot(dx, dy);
-            callbacksRef.current.onMove(me.x + (dx / len) * 140, me.y + (dy / len) * 140);
+            callbacksRef.current.onMove(me.x + (dx / len) * 140, me.y + (dy / len) * 140, true);
           }
         }
 

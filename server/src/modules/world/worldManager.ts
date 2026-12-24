@@ -1,12 +1,22 @@
 import { Server as SocketIOServer } from 'socket.io';
 import { v4 as uuid } from 'uuid';
 import { db } from '../../db/database.js';
-import { ISLANDS, clampToLand, randomLandPoint } from '../../configs/islands.js';
+import { ISLANDS } from '../../configs/islands.js';
 import { ITEMS } from '../../configs/items.js';
 import { MOBS, type MobDef } from '../../configs/mobs.js';
+import {
+  DARK_GRACE_SECONDS,
+  DARK_HIT_EVERY_SECONDS,
+  DARK_HIT_PCT,
+  FIRE_LIGHT,
+  STARVE_HIT_PCT,
+  TORCH_LIGHT,
+  WAKE_HUNGER_PCT,
+} from '../../configs/survival.js';
 import { computeDerivedStats, expForNextLevel, getCharacterState, getInventory } from '../auth/authService.js';
-import { addItemToInventory, addSkillExp, useConsumableItem } from '../crafting/craftService.js';
+import { addItemToInventory, addSkillExp, equipItem, useConsumableItem } from '../crafting/craftService.js';
 import { Exploration } from './exploration.js';
+import { LAND, type Point } from './landNav.js';
 import type {
   AutoFarmConfig,
   CharacterState,
@@ -66,6 +76,8 @@ interface OnlinePlayer {
   y: number;
   targetX: number | null;
   targetY: number | null;
+  direct: boolean; // steering by keyboard: slide along obstacles, look for no way round
+  route: { goal: Point; corners: Point[] } | null; // the way to the target, found when it is first needed
   attackOrder: AttackOrder | null; // the clicked target, until hit once or gone
   hp: number;
   maxHp: number;
@@ -76,16 +88,22 @@ interface OnlinePlayer {
   fatigue: number;
   maxFatigue: number;
   autoFarm: AutoFarmConfig;
+  autoSearchTick: number; // no new search before this tick
+  autoTargetId: string | null; // what Auto is after; kept until it is gone, so a detour does not change its mind
   autoAnchor: { x: number; y: number }; // where Auto was started; centre of its roaming radius
   lastActionAt: number;
   torch: boolean; // one is equipped
-  lastTorchTick: number;
+  lastSecondTick: number;
+  darkSeconds: number; // spent in the dark without a break
+  sheltering: boolean; // Auto-Farm is sitting out the night at camp
   exploration: Exploration | null; // of the island they are on; loaded on the first tick there
   lastHungerTick: number;
   lastSaveAt: number;
 }
 
 const DAY_CYCLE_MS = 180_000; // 3 minutes per full Day/Dusk/Night cycle for engaging web play
+const NIGHT_AT = 0.72; // of the cycle
+const WALK_SPEED = 11; // pixels per 50 ms tick = 220px/s
 const SIGHT_BY_DAY = 650; // about half a screen
 const SIGHT_BY_FIRE = 230;
 
@@ -110,7 +128,7 @@ export class WorldManager {
     const dayCount = Math.floor(elapsed / DAY_CYCLE_MS) + 1;
     const dayTime = (elapsed % DAY_CYCLE_MS) / DAY_CYCLE_MS;
     let dayPhase: DayPhase = 'day';
-    if (dayTime >= 0.72) dayPhase = 'night';
+    if (dayTime >= NIGHT_AT) dayPhase = 'night';
     else if (dayTime >= 0.58) dayPhase = 'dusk';
     return { dayTime, dayPhase, dayCount };
   }
@@ -127,11 +145,11 @@ export class WorldManager {
 
     // Keep trees and rocks from growing into each other
     const randPos = () => {
-      let pos = randomLandPoint(islandId);
+      let pos = LAND[islandId].randomSpot();
       for (let tries = 0; tries < 12; tries++) {
         const crowded = Array.from(runtime.resources.values()).some((r) => Math.hypot(r.x - pos.x, r.y - pos.y) < 90);
         if (!crowded) break;
-        pos = randomLandPoint(islandId);
+        pos = LAND[islandId].randomSpot();
       }
       return pos;
     };
@@ -209,16 +227,16 @@ export class WorldManager {
         { x: 1120, y: 740 },
         { x: 300, y: 760 },
         // Further out, clear of anything built before the island grew
-        { x: -260, y: 180 },
+        { x: -160, y: 120 },
         { x: -420, y: 620 },
         { x: -120, y: 980 },
         { x: 420, y: 1180 },
         { x: 960, y: 1240 },
-        { x: 1500, y: 1020 },
+        { x: 1330, y: 1080 },
         { x: 1760, y: 560 },
-        { x: 1560, y: 60 },
+        { x: 1720, y: 20 },
         { x: 1020, y: -240 },
-        { x: 380, y: -200 },
+        { x: 400, y: -140 },
       ];
       spots.forEach((p, idx) => {
         const id = `home_res_${idx}`;
@@ -312,10 +330,13 @@ export class WorldManager {
       name: char.name,
       level: char.level,
       skin: char.skin,
-      x: char.x,
-      y: char.y,
+      ...LAND[runtime.islandId].nearestWalkable({ x: char.x, y: char.y }), // the land may have changed since
       targetX: null,
       targetY: null,
+      direct: false,
+      route: null,
+      autoTargetId: null,
+      autoSearchTick: 0,
       attackOrder: null,
       hp: char.hp,
       maxHp: char.maxHp,
@@ -329,7 +350,9 @@ export class WorldManager {
       autoAnchor: { x: char.x, y: char.y },
       lastActionAt: 0,
       torch: this.getEquippedTorch(characterId) !== undefined,
-      lastTorchTick: Date.now(),
+      lastSecondTick: Date.now(),
+      darkSeconds: 0,
+      sheltering: false,
       exploration: null,
       lastHungerTick: Date.now(),
       lastSaveAt: Date.now(),
@@ -378,13 +401,14 @@ export class WorldManager {
     p.torch = this.getEquippedTorch(characterId) !== undefined;
   }
 
-  public setMoveTarget(characterId: string, x: number, y: number) {
+  public setMoveTarget(characterId: string, x: number, y: number, direct: boolean) {
     const p = this.players.get(characterId);
     if (!p || !Number.isFinite(x) || !Number.isFinite(y)) return;
-    const land = clampToLand(p.islandId, x, y);
+    const spot = direct ? { x, y } : LAND[p.islandId].reachableSpot(p, { x, y });
     p.attackOrder = null;
-    p.targetX = land.x;
-    p.targetY = land.y;
+    p.direct = direct;
+    p.targetX = spot.x;
+    p.targetY = spot.y;
   }
 
   public updateAutoFarm(characterId: string, config: AutoFarmConfig): CharacterState {
@@ -395,6 +419,8 @@ export class WorldManager {
         p.attackOrder = null;
       }
       p.autoFarm = config;
+      p.autoTargetId = null;
+      p.autoSearchTick = 0;
     }
     db.prepare('UPDATE characters SET autofarm_json = ? WHERE id = ?').run(JSON.stringify(config), characterId);
     return getCharacterState(characterId);
@@ -446,8 +472,7 @@ export class WorldManager {
     }
 
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('ตำแหน่งที่วางไม่ถูกต้อง');
-    const land = clampToLand('home', x, y);
-    if (land.x !== x || land.y !== y) throw new Error('วางในน้ำไม่ได้ กรุณาเลือกจุดบนพื้นดิน');
+    if (!LAND.home.canBuildAt(x, y)) throw new Error('วางในน้ำ บนสะพาน หรือบนเนินไม่ได้ กรุณาเลือกพื้นราบ');
 
     const inv = getInventory(characterId);
     const item = inv.find((i) => i.uid === itemUid);
@@ -652,7 +677,6 @@ export class WorldManager {
       const mobDef = MOBS[mob.defId];
       const rawDmg = mobDef ? mobDef.atk : 8;
       const taken = Math.max(2, rawDmg - Math.floor(def * 0.7));
-      p.hp = Math.max(0, p.hp - taken);
       this.degradeEquipment(p.characterId, 'armor');
       this.emitAction(p.roomKey, {
         actorType: 'mob',
@@ -663,21 +687,51 @@ export class WorldManager {
         targetY: p.y,
         kind: 'attack',
       });
-      this.emitFloatingText(p.socketId, p.x, p.y - 44, `-${taken}`, '#ef4444');
-
-      if (p.hp <= 0) {
-        // Knocked out -> respawn at camp with 60% HP
-        p.hp = Math.round(p.maxHp * 0.6);
-        p.x = 680;
-        p.y = 520;
-        p.targetX = null;
-        p.targetY = null;
-        p.attackOrder = null;
-        p.autoFarm.enabled = false;
-        this.emitFloatingText(p.socketId, p.x, p.y - 55, 'หมดสติ! ถูกส่งกลับค่าย', '#f87171');
-      }
-      this.pushPlayerUpdate(p);
+      this.hurtPlayer(p, taken);
     }
+  }
+
+  private hurtPlayer(p: OnlinePlayer, damage: number) {
+    p.hp = Math.max(0, p.hp - damage);
+    this.emitFloatingText(p.socketId, p.x, p.y - 44, `-${damage}`, '#ef4444');
+
+    if (p.hp <= 0) {
+      // Knocked out -> respawn at camp with 60% HP
+      p.hp = Math.round(p.maxHp * 0.6);
+      p.hunger = Math.max(p.hunger, Math.round(p.maxHunger * WAKE_HUNGER_PCT));
+      p.x = 680;
+      p.y = 520;
+      p.targetX = null;
+      p.targetY = null;
+      p.attackOrder = null;
+      p.autoFarm.enabled = false;
+      p.darkSeconds = 0;
+      this.emitFloatingText(p.socketId, p.x, p.y - 55, 'หมดสติ! ถูกส่งกลับค่าย', '#f87171');
+    }
+    this.pushPlayerUpdate(p);
+  }
+
+  /** Whether a fire, or a torch in anyone's hand, reaches this player. */
+  private inLight(p: OnlinePlayer, runtime: IslandRuntime): boolean {
+    if (p.torch) return true;
+    for (const s of runtime.structures.values()) {
+      if (Math.hypot(s.x - p.x, s.y - p.y) < (FIRE_LIGHT[s.type] ?? 0)) return true;
+    }
+    for (const o of this.players.values()) {
+      if (o.torch && o.roomKey === p.roomKey && Math.hypot(o.x - p.x, o.y - p.y) < TORCH_LIGHT) return true;
+    }
+    return false;
+  }
+
+  /** Runs once a second. Home is the one place where the dark is only dark. */
+  private tickDarkness(p: OnlinePlayer, runtime: IslandRuntime, dayPhase: DayPhase) {
+    if (dayPhase !== 'night' || p.islandId === 'home' || this.inLight(p, runtime)) {
+      p.darkSeconds = 0;
+      return;
+    }
+    p.darkSeconds += 1;
+    const past = p.darkSeconds - DARK_GRACE_SECONDS;
+    if (past >= 0 && past % DARK_HIT_EVERY_SECONDS === 0) this.hurtPlayer(p, Math.ceil(p.maxHp * DARK_HIT_PCT));
   }
 
   private stopAutoIfBagFull(p: OnlinePlayer) {
@@ -703,10 +757,7 @@ export class WorldManager {
 
     let sight = SIGHT_BY_DAY;
     if (dayPhase === 'night') {
-      const byFire = Array.from(runtime.structures.values()).some(
-        (s) => (s.type === 'campfire' || s.type === 'torch_post') && Math.hypot(s.x - p.x, s.y - p.y) < SIGHT_BY_FIRE
-      );
-      sight = p.torch || byFire ? SIGHT_BY_FIRE : 0;
+      sight = this.inLight(p, runtime) ? SIGHT_BY_FIRE : 0;
     }
     const opened = sight > 0 && map.reveal(p.x, p.y, sight);
     if (opened) map.save();
@@ -886,13 +937,11 @@ export class WorldManager {
           m.wanderY = null;
         } else if (!m.dead && !m.targetPlayerId) {
           if (m.wanderX === null && this.tickCounter % 65 === 0 && Math.random() < 0.45) {
-            const spot = clampToLand(
-              runtime.islandId,
-              m.homeX + (Math.random() - 0.5) * 140,
-              m.homeY + (Math.random() - 0.5) * 110
-            );
-            m.wanderX = spot.x;
-            m.wanderY = spot.y;
+            const spot = { x: m.homeX + (Math.random() - 0.5) * 140, y: m.homeY + (Math.random() - 0.5) * 110 };
+            if (LAND[runtime.islandId].lineIsClear(m, spot)) {
+              m.wanderX = spot.x;
+              m.wanderY = spot.y;
+            }
           }
           if (m.wanderX !== null && m.wanderY !== null) {
             const dx = m.wanderX - m.x;
@@ -925,21 +974,29 @@ export class WorldManager {
           (s) => (s.type === 'campfire' || s.type === 'tent') && Math.hypot(s.x - p.x, s.y - p.y) < 170
         );
         if (nearCamp) {
-          p.hp = Math.min(p.maxHp, p.hp + 10);
+          // Rest does not heal an empty stomach, but nobody starves beside a fire
+          if (p.hunger > 0) p.hp = Math.min(p.maxHp, p.hp + 10);
           p.energy = Math.min(p.maxEnergy, p.energy + 12);
         } else {
           p.hunger = Math.max(0, p.hunger - 1);
           p.energy = Math.min(p.maxEnergy, p.energy + 3);
         }
+        if (p.hunger <= 0 && !nearCamp && p.islandId !== 'home') {
+          this.hurtPlayer(p, Math.ceil(p.maxHp * STARVE_HIT_PCT));
+        } else {
+          this.pushPlayerUpdate(p);
+        }
       }
 
-      if (now - p.lastTorchTick >= 1000) {
-        p.lastTorchTick = now;
+      if (now - p.lastSecondTick >= 1000) {
+        p.lastSecondTick = now;
         if (p.torch && dayPhase === 'night') this.burnTorch(p);
+        this.tickDarkness(p, runtime, dayPhase);
       }
 
       // A clicked target comes before Auto-Farm's own choice
       if (p.attackOrder) {
+        p.direct = false;
         this.runAttackOrder(p, p.attackOrder, runtime, dayPhase, now);
       } else if (p.autoFarm.enabled && p.islandId !== 'home') {
         if (p.fatigue <= 0) {
@@ -947,28 +1004,12 @@ export class WorldManager {
           this.emitFloatingText(p.socketId, p.x, p.y - 50, 'Fatigue หมด! หยุด Auto-Farm', '#fb923c');
           this.pushPlayerUpdate(p);
         } else {
+          p.direct = false;
           this.runAutoFarmStep(p, runtime, dayPhase, now);
         }
       }
 
-      // Smooth movement (20 Hz tick -> 11px/tick = 220px/s)
-      if (p.targetX !== null && p.targetY !== null) {
-        const dx = p.targetX - p.x;
-        const dy = p.targetY - p.y;
-        const dist = Math.hypot(dx, dy);
-        const speed = 11;
-        if (dist <= speed) {
-          p.x = p.targetX;
-          p.y = p.targetY;
-          p.targetX = null;
-          p.targetY = null;
-        } else {
-          // Follow the shore where the straight line would cross a bay
-          const step = clampToLand(p.islandId, p.x + (dx / dist) * speed, p.y + (dy / dist) * speed);
-          p.x = step.x;
-          p.y = step.y;
-        }
-      }
+      this.walk(p);
 
       if (this.tickCounter % 5 === 0) this.explore(p, runtime, dayPhase);
 
@@ -990,6 +1031,112 @@ export class WorldManager {
         this.io.to(runtime.roomKey).emit('world:update', update);
       }
     }
+  }
+
+  /** One tick of walking towards the target, round rivers and hills. */
+  private walk(p: OnlinePlayer) {
+    if (p.targetX === null || p.targetY === null) {
+      p.route = null;
+      return;
+    }
+    const nav = LAND[p.islandId];
+    const target = { x: p.targetX, y: p.targetY };
+    const moveTo = (to: Point) => {
+      p.x = to.x;
+      p.y = to.y;
+    };
+    const stop = () => {
+      p.targetX = null;
+      p.targetY = null;
+      p.route = null;
+    };
+
+    if (p.direct) {
+      const near = Math.hypot(target.x - p.x, target.y - p.y) <= WALK_SPEED;
+      const step = near && nav.isWalkable(target.x, target.y) ? target : nav.slide(p, target, WALK_SPEED);
+      if (near || (step.x === p.x && step.y === p.y)) stop();
+      moveTo(step);
+      return;
+    }
+
+    // A mob moves while it is being chased; a few steps do not call for a new route
+    if (!p.route || Math.hypot(p.route.goal.x - target.x, p.route.goal.y - target.y) > 40) {
+      const corners = nav.findPath(p, target);
+      if (!corners) {
+        stop();
+        return;
+      }
+      p.route = { goal: target, corners };
+    }
+    let left = WALK_SPEED;
+    const { corners } = p.route;
+    while (corners.length > 0) {
+      const dist = Math.hypot(corners[0].x - p.x, corners[0].y - p.y);
+      if (dist > left) {
+        moveTo({ x: p.x + ((corners[0].x - p.x) / dist) * left, y: p.y + ((corners[0].y - p.y) / dist) * left });
+        return;
+      }
+      moveTo(corners.shift()!);
+      left -= dist;
+    }
+    stop();
+  }
+
+  /**
+   * Keeps Auto-Farm alive while nobody is watching: it lights a torch from the bag for the night, waits at the
+   * campfire when its torches will not last, and gives up at camp when starving. True = no farming this tick.
+   */
+  private autoTakeShelter(p: OnlinePlayer, runtime: IslandRuntime): boolean {
+    const camp = Array.from(runtime.structures.values()).find((s) => s.type === 'campfire');
+    if (!camp) return false;
+    const dist = Math.hypot(camp.x - p.x, camp.y - p.y);
+    const starving = p.hunger <= 0;
+
+    if (!starving) {
+      // Looks through the bag, so once a second is enough
+      if (this.tickCounter % 20 === 0) p.sheltering = !this.canStayOut(p);
+      if (!p.sheltering) return false;
+    }
+
+    if (dist > 140) {
+      p.targetX = camp.x;
+      p.targetY = camp.y;
+      return true;
+    }
+    p.targetX = null;
+    p.targetY = null;
+    if (starving) {
+      p.autoFarm.enabled = false;
+      this.emitFloatingText(p.socketId, p.x, p.y - 70, 'หิวเกินไป! หยุด Auto-Farm', '#fb923c');
+      this.pushPlayerUpdate(p);
+    }
+    return true;
+  }
+
+  /** Whether daylight and the torches carried still leave time to walk back to camp. */
+  private canStayOut(p: OnlinePlayer): boolean {
+    const { dayTime } = this.getDayState();
+    const msToNight = Math.max(0, NIGHT_AT - dayTime) * DAY_CYCLE_MS;
+    const msNeeded = (LAND[p.islandId].distanceToCamp(p) / WALK_SPEED) * 50 + 3000;
+    if (msToNight > msNeeded) return true;
+
+    if (!p.torch) this.lightSpareTorch(p);
+    // A torch burns one durability per second of night
+    const { seconds } = db
+      .prepare("SELECT COALESCE(SUM(durability), 0) AS seconds FROM inventory_items WHERE character_id = ? AND item_id = 'torch'")
+      .get(p.characterId) as { seconds: number };
+    return msToNight + seconds * 1000 > msNeeded;
+  }
+
+  private lightSpareTorch(p: OnlinePlayer) {
+    const spare = db
+      .prepare("SELECT uid FROM inventory_items WHERE character_id = ? AND item_id = 'torch' AND equipped_slot IS NULL LIMIT 1")
+      .get(p.characterId) as { uid: string } | undefined;
+    if (!spare) return;
+    equipItem(p.characterId, spare.uid);
+    p.torch = true;
+    this.emitFloatingText(p.socketId, p.x, p.y - 60, 'จุดคบเพลิง!', '#fbbf24');
+    this.pushPlayerUpdate(p);
   }
 
   private runAutoFarmStep(p: OnlinePlayer, runtime: IslandRuntime, dayPhase: DayPhase, now: number) {
@@ -1014,7 +1161,8 @@ export class WorldManager {
           // ignore
         }
       }
-    } else if (autoEatThreshold > 0 && hungerPct <= autoEatThreshold) {
+    }
+    if (autoEatThreshold > 0 && hungerPct <= autoEatThreshold) {
       const inv = getInventory(p.characterId);
       const food = inv.find((i) => ITEMS[i.itemId]?.category === 'food');
       if (food) {
@@ -1029,67 +1177,72 @@ export class WorldManager {
       }
     }
 
-    // Nearest target among the chosen types, inside the roaming radius
-    const { mode, skipTargets = [], priority = 'nearest', radius = 0 } = p.autoFarm;
-    const wanted = (type: string, x: number, y: number) =>
-      !skipTargets.includes(type) &&
-      (radius === 0 || Math.hypot(x - p.autoAnchor.x, y - p.autoAnchor.y) <= radius);
+    if (this.autoTakeShelter(p, runtime)) return;
 
-    let bestMob: InternalMob | null = null;
-    let mobDist = Infinity;
-    if (mode !== 'resources') {
-      for (const m of runtime.mobs.values()) {
-        if (m.dead || (m.isNightMob && dayPhase !== 'night') || !wanted(m.defId, m.x, m.y)) continue;
-        const d = Math.hypot(m.x - p.x, m.y - p.y);
-        if (d < mobDist) {
-          mobDist = d;
-          bestMob = m;
-        }
-      }
-    }
+    const { mob, res } = this.pickAutoTarget(p, runtime, dayPhase);
+    const { radius = 0 } = p.autoFarm;
+    const target = mob ?? res;
 
-    let bestRes: InternalResource | null = null;
-    let resDist = Infinity;
-    if (mode !== 'mobs') {
-      for (const r of runtime.resources.values()) {
-        if (r.depleted || !wanted(r.type, r.x, r.y)) continue;
-        const d = Math.hypot(r.x - p.x, r.y - p.y);
-        if (d < resDist) {
-          resDist = d;
-          bestRes = r;
-        }
-      }
-    }
-
-    if (bestMob && bestRes) {
-      const mobFirst = priority === 'nearest' ? mobDist <= resDist : priority === 'mobs';
-      if (mobFirst) bestRes = null;
-      else bestMob = null;
-    }
-    const bestDist = bestMob ? mobDist : resDist;
-
-    if (bestMob) {
-      if (bestDist > 85) {
-        p.targetX = bestMob.x;
-        p.targetY = bestMob.y;
-      } else if (now - p.lastActionAt >= 750) {
+    if (target) {
+      if (Math.hypot(target.x - p.x, target.y - p.y) > (mob ? 85 : 80)) {
+        p.targetX = target.x;
+        p.targetY = target.y;
+      } else if (now - p.lastActionAt >= (mob ? 750 : 700)) {
         p.targetX = null;
         p.targetY = null;
-        this.hitMob(p, bestMob, true);
-      }
-    } else if (bestRes) {
-      if (bestDist > 80) {
-        p.targetX = bestRes.x;
-        p.targetY = bestRes.y;
-      } else if (now - p.lastActionAt >= 700) {
-        p.targetX = null;
-        p.targetY = null;
-        this.hitResource(p, bestRes, true);
+        if (mob) this.hitMob(p, mob, true);
+        else if (res) this.hitResource(p, res, true);
       }
     } else if (radius > 0 && Math.hypot(p.autoAnchor.x - p.x, p.autoAnchor.y - p.y) > 60) {
       // Nothing to do right now: wait at the starting point
       p.targetX = p.autoAnchor.x;
       p.targetY = p.autoAnchor.y;
     }
+  }
+
+  /** Auto-Farm's target: the one it is already after, or the nearest on foot among the chosen types. */
+  private pickAutoTarget(p: OnlinePlayer, runtime: IslandRuntime, dayPhase: DayPhase): { mob?: InternalMob; res?: InternalResource } {
+    const { mode, skipTargets = [], priority = 'nearest', radius = 0 } = p.autoFarm;
+    const wanted = (type: string, x: number, y: number) =>
+      !skipTargets.includes(type) &&
+      (radius === 0 || Math.hypot(x - p.autoAnchor.x, y - p.autoAnchor.y) <= radius);
+    const mobOk = (m: InternalMob) =>
+      mode !== 'resources' && !m.dead && !(m.isNightMob && dayPhase !== 'night') && wanted(m.defId, m.x, m.y);
+    const resOk = (r: InternalResource) => mode !== 'mobs' && !r.depleted && wanted(r.type, r.x, r.y);
+
+    if (p.autoTargetId) {
+      const mob = runtime.mobs.get(p.autoTargetId);
+      if (mob && mobOk(mob)) return { mob };
+      const res = runtime.resources.get(p.autoTargetId);
+      if (res && resOk(res)) return { res };
+      p.autoTargetId = null;
+    }
+    // Waiting for something to respawn needs no answer 20 times a second
+    if (this.tickCounter < p.autoSearchTick) return {};
+
+    const nav = LAND[p.islandId];
+    const field = nav.distancesFrom(p);
+    // With a radius set, something just over the river can be a long way off by the bridge
+    const reach = radius > 0 ? radius * 2 : Infinity;
+    const nearest = <T extends Point>(list: Iterable<T>, ok: (t: T) => boolean) => {
+      let best: T | undefined;
+      let dist = reach;
+      for (const t of list) {
+        if (!ok(t)) continue;
+        const d = nav.lookUp(field, t);
+        if (d < dist) {
+          dist = d;
+          best = t;
+        }
+      }
+      return { best, dist };
+    };
+    const mob = nearest(runtime.mobs.values(), mobOk);
+    const res = nearest(runtime.resources.values(), resOk);
+    const mobFirst = mob.best && (!res.best || (priority === 'nearest' ? mob.dist <= res.dist : priority === 'mobs'));
+    const chosen = mobFirst ? mob.best : res.best;
+    p.autoTargetId = chosen?.id ?? null;
+    if (!chosen) p.autoSearchTick = this.tickCounter + 20;
+    return mobFirst ? { mob: mob.best } : { res: res.best };
   }
 }

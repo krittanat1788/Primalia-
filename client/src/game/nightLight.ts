@@ -7,7 +7,7 @@ export interface Light {
   playerId?: string; // the torch bearer, for lights that move
 }
 
-// Only fire gives light, in world pixels
+// Only fire gives light, in world pixels. Keep in step with server/src/configs/survival.ts
 const LIGHT_RADIUS: Partial<Record<StructureState['type'], number>> = { campfire: 230, torch_post: 270 };
 const TORCH_RADIUS = 200;
 
@@ -28,6 +28,14 @@ export function getLights(snap: WorldSnapshot): Light[] {
     if (p.torch) lights.push({ x: p.x, y: p.y - 30, r: TORCH_RADIUS, playerId: p.id });
   }
   return lights;
+}
+
+/** The server's own rule for who is safe from the dark. */
+export function isInLight(snap: WorldSnapshot, x: number, y: number): boolean {
+  return (
+    snap.structures.some((s) => Math.hypot(s.x - x, s.y - y) < (LIGHT_RADIUS[s.type] ?? 0)) ||
+    snap.players.some((p) => p.torch && Math.hypot(p.x - x, p.y - y) < TORCH_RADIUS)
+  );
 }
 
 /** Whether something standing at this world position can be seen right now. */

@@ -176,6 +176,28 @@ export interface OtherPlayerState {
   autoFarming: boolean;
 }
 
+/** Water nobody can wade through. */
+export interface RiverDef {
+  width: number;
+  points: number[]; // middle of the water as x0, y0, x1, y1, ...
+}
+
+export interface BridgeDef {
+  x: number;
+  y: number;
+  angle: number; // the way one walks across, in radians
+  length: number;
+  width: number;
+}
+
+/** Too steep to climb, so everyone walks round it. */
+export interface HillDef {
+  x: number;
+  y: number;
+  height: number; // how far the top stands above the foot, in world pixels
+  base: number[]; // outline of the foot as x0, y0, x1, y1, ...
+}
+
 export interface IslandDef {
   id: string;
   name: string;
@@ -190,6 +212,9 @@ export interface IslandDef {
   width: number;
   height: number;
   coast: number[]; // shoreline polygon as x0, y0, x1, y1, ...
+  rivers: RiverDef[];
+  bridges: BridgeDef[];
+  hills: HillDef[];
   description: string;
 }
 

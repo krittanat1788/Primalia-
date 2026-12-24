@@ -1,4 +1,5 @@
 import type { IslandDef } from '../../../shared/src/types.js';
+import { buildTerrain } from './terrain.js';
 
 /** An island is a wobbly ellipse round its camp. */
 interface Shape {
@@ -55,27 +56,32 @@ function outline(islandId: string): Pick<IslandDef, 'left' | 'top' | 'width' | '
   };
 }
 
-/** The point itself when it is on dry land, otherwise the nearest dry spot towards the camp. */
-export function clampToLand(islandId: string, x: number, y: number): { x: number; y: number } {
+/** Where a point lies seen from the camp, and where the walkable land ends in that direction. */
+function fromCentre(islandId: string, x: number, y: number) {
   const s = SHAPES[islandId];
   const nx = (x - s.x) / s.rx;
   const ny = (y - s.y) / s.ry;
-  const limit = shoreAt(s.seed, Math.atan2(ny, nx)) - BEACH / s.ry;
-  const dist = Math.hypot(nx, ny);
+  return { s, nx, ny, dist: Math.hypot(nx, ny), limit: shoreAt(s.seed, Math.atan2(ny, nx)) - BEACH / s.ry };
+}
+
+/** Roughly how far a point is from the edge of the walkable land; negative beyond it. */
+export function shoreGap(islandId: string, x: number, y: number): number {
+  const { s, dist, limit } = fromCentre(islandId, x, y);
+  return (limit - dist) * s.ry;
+}
+
+/** The point itself when it is not at sea, otherwise the nearest dry spot towards the camp. */
+export function clampToLand(islandId: string, x: number, y: number): { x: number; y: number } {
+  const { s, nx, ny, dist, limit } = fromCentre(islandId, x, y);
   if (dist <= limit) return { x, y };
   return { x: s.x + (nx / dist) * limit * s.rx, y: s.y + (ny / dist) * limit * s.ry };
 }
 
-/** An even scatter over the whole island, kept off the camp in the middle. */
-export function randomLandPoint(islandId: string): { x: number; y: number } {
-  const s = SHAPES[islandId];
-  for (;;) {
-    const x = s.x + (Math.random() * 2 - 1) * s.rx * 1.25;
-    const y = s.y + (Math.random() * 2 - 1) * s.ry * 1.25;
-    const land = clampToLand(islandId, x, y);
-    if (land.x === x && land.y === y && Math.hypot(x - s.x, y - s.y) > 130) return { x, y };
-  }
-}
+/** Everything about an island that follows from its shape. */
+const landscape = (islandId: string) => ({
+  ...outline(islandId),
+  ...buildTerrain(islandId, (x, y) => -shoreGap(islandId, x, y)),
+});
 
 export const ISLANDS: Record<string, IslandDef> = {
   home: {
@@ -86,7 +92,7 @@ export const ISLANDS: Record<string, IslandDef> = {
     biome: 'home',
     minLevel: 1,
     maxLevel: 99,
-    ...outline('home'),
+    ...landscape('home'),
     description: 'พื้นที่ปลอดภัยสำหรับสร้างฐาน วางโต๊ะคราฟต์ ก่อกองไฟ และพักฟื้นพลังงาน',
   },
   meadow: {
@@ -97,7 +103,7 @@ export const ISLANDS: Record<string, IslandDef> = {
     biome: 'meadow',
     minLevel: 1,
     maxLevel: 10,
-    ...outline('meadow'),
+    ...landscape('meadow'),
     description: 'เกาะเริ่มต้นอุดมไปด้วยไม้สน หินเหล็กไฟ เบอร์รี่ และสัตว์ป่าขนาดเล็ก เหมาะสำหรับเปิด Auto-Farm',
   },
   wildwood: {
@@ -108,7 +114,7 @@ export const ISLANDS: Record<string, IslandDef> = {
     biome: 'wildwood',
     minLevel: 11,
     maxLevel: 20,
-    ...outline('wildwood'),
+    ...landscape('wildwood'),
     description: 'ป่าลึกอันตรายที่มีไม้เนื้อแข็ง แร่เหล็ก แร็พเตอร์ป่าทึบ และอสูรเงากลางคืน',
   },
 };

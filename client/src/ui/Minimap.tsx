@@ -200,6 +200,48 @@ export const Minimap: React.FC<MinimapProps> = ({ snapshot, explored, selfCharId
     g.fillStyle = GROUND[island.biome] ?? GROUND.meadow;
     g.fill();
 
+    g.lineJoin = 'round';
+    for (const { points, width: across } of island.rivers) {
+      const course = new Path2D();
+      for (let i = 0; i < points.length; i += 2) course.lineTo(mapX(points[i]), mapY(points[i + 1]));
+      const wide = Math.max(3, across * scale);
+      g.lineWidth = wide + 2;
+      g.strokeStyle = '#2b2018';
+      g.stroke(course);
+      g.lineWidth = wide;
+      g.strokeStyle = SEA;
+      g.stroke(course);
+    }
+    for (const b of island.bridges) {
+      const reach = Math.max(6, (b.length * scale) / 2);
+      const dx = Math.cos(b.angle) * reach;
+      const dy = Math.sin(b.angle) * reach;
+      for (const [line, color] of [[Math.max(5, b.width * scale) + 2, '#2b2018'], [Math.max(5, b.width * scale), '#a8763e']] as const) {
+        g.beginPath();
+        g.moveTo(mapX(b.x) - dx, mapY(b.y) - dy);
+        g.lineTo(mapX(b.x) + dx, mapY(b.y) + dy);
+        g.lineWidth = line;
+        g.strokeStyle = color;
+        g.stroke();
+      }
+    }
+    for (const h of island.hills) {
+      trace(h.base);
+      g.fillStyle = '#8f7a52';
+      g.fill();
+      g.lineWidth = 1.5;
+      g.strokeStyle = '#2b2018';
+      g.stroke();
+      // The lighter top, drawn up the page as in the world
+      g.beginPath();
+      for (let i = 0; i < h.base.length; i += 2) {
+        g.lineTo(mapX(h.x + (h.base[i] - h.x) * 0.6), mapY(h.y + (h.base[i + 1] - h.y) * 0.6 - h.height * 0.4));
+      }
+      g.closePath();
+      g.fillStyle = '#c2ab74';
+      g.fill();
+    }
+
     if (self) {
       // Area currently visible on screen (the world is drawn 1:1)
       const vw = window.innerWidth * scale;

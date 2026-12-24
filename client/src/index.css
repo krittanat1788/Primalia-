@@ -127,6 +127,22 @@
   }
 }
 
+/* Edges close in while the dark or hunger is hurting the player */
+.survival-danger {
+  background: radial-gradient(ellipse at center, transparent 45%, rgba(120, 16, 10, 0.55) 100%);
+  animation: survival-danger 1.6s ease-in-out infinite;
+}
+@keyframes survival-danger {
+  50% {
+    opacity: 0.45;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .survival-danger {
+    animation: none;
+  }
+}
+
 /* World cursor follows what a click would do. !important beats the inline cursor Pixi sets. */
 .world-canvas canvas {
   cursor: var(--cursor-default) !important;

@@ -23,6 +23,7 @@ import { Hotbar, useHotbar } from './ui/Hotbar';
 import { DraggablePanel } from './ui/DraggablePanel';
 import { Minimap } from './ui/Minimap';
 import { StatPanel } from './ui/StatPanel';
+import { SurvivalAlert } from './ui/SurvivalAlert';
 import type {
   AutoFarmConfig,
   AutoFarmTarget,
@@ -310,7 +311,7 @@ export function App() {
         floatingEvents={floatingEvents}
         actionEvents={actionEvents}
         buildItemUid={buildItemUid}
-        onMove={(x, y) => socketRef.current?.emit('player:move', { x, y })}
+        onMove={(x, y, direct) => socketRef.current?.emit('player:move', { x, y, direct })}
         onInteract={(targetType, targetId) =>
           socketRef.current?.emit('player:interact', { targetType, targetId, repeat: repeatAttack })
         }
@@ -320,6 +321,8 @@ export function App() {
           setBuildItemUid(null);
         }}
       />
+
+      {snapshot && <SurvivalAlert snapshot={snapshot} character={character} />}
 
       {/* === TOP HUD === */}
       <div className="pointer-events-none fixed top-0 inset-x-0 z-20 p-3 flex flex-wrap items-start justify-between gap-2">
@@ -346,7 +349,7 @@ export function App() {
             <div className="text-xs font-bold text-amber-100">{snapshot?.island.nameTh || 'กำลังโหลดเกาะ...'}</div>
             <div className="text-[10px] text-stone-400">
               วันที่ {snapshot?.dayCount || 1} •{' '}
-              {dayPhase === 'day' ? 'กลางวัน (ปลอดภัย)' : dayPhase === 'dusk' ? 'โพล้เพล้' : 'กลางคืน (อสูรเงาออกล่า!)'}
+              {dayPhase === 'day' ? 'กลางวัน (ปลอดภัย)' : dayPhase === 'dusk' ? 'โพล้เพล้ (เตรียมคบเพลิง!)' : 'กลางคืน (อยู่ใกล้แสงไฟ!)'}
             </div>
           </div>
         </button>
