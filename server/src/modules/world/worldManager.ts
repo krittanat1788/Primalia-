@@ -3,7 +3,15 @@ import { v4 as uuid } from 'uuid';
 import { db } from '../../db/database.js';
 import { ISLANDS } from '../../configs/islands.js';
 import { ITEMS } from '../../configs/items.js';
-import { MOBS, type MobDef } from '../../configs/mobs.js';
+import {
+  GRUDGE_MS,
+  MAX_HUNTERS,
+  MOBS,
+  MOB_LEASH,
+  MOB_REACH,
+  NOTICE_MS,
+  type MobDef,
+} from '../../configs/mobs.js';
 import {
   DARK_GRACE_SECONDS,
   DARK_HIT_EVERY_SECONDS,
@@ -46,6 +54,16 @@ interface InternalMob extends MobState {
   wanderX: number | null;
   wanderY: number | null;
   lastAttackAt: number;
+  chargeAt: number; // has seen its target, and stands still until then
+  grudgeUntil: number; // was hit a moment ago
+  goingHome: boolean; // gave up a chase; ignores everyone on the way
+  route: Route | null;
+  nextSearchAt: number; // no new way round obstacles before this
+}
+
+interface Route {
+  goal: Point;
+  corners: Point[];
 }
 
 interface IslandRuntime {
@@ -77,7 +95,7 @@ interface OnlinePlayer {
   targetX: number | null;
   targetY: number | null;
   direct: boolean; // steering by keyboard: slide along obstacles, look for no way round
-  route: { goal: Point; corners: Point[] } | null; // the way to the target, found when it is first needed
+  route: Route | null; // the way to the target, found when it is first needed
   attackOrder: AttackOrder | null; // the clicked target, until hit once or gone
   hp: number;
   maxHp: number;
@@ -99,6 +117,7 @@ interface OnlinePlayer {
   exploration: Exploration | null; // of the island they are on; loaded on the first tick there
   lastHungerTick: number;
   lastSaveAt: number;
+  safeUntil: number; // mobs leave them alone while the game is still loading
 }
 
 const DAY_CYCLE_MS = 180_000; // 3 minutes per full Day/Dusk/Night cycle for engaging web play
@@ -106,6 +125,7 @@ const NIGHT_AT = 0.72; // of the cycle
 const WALK_SPEED = 220; // pixels per second
 const MOB_SPEED = 64;
 const TICK_MS = 50; // asked for; Windows timers make it about 62, so movement goes by the time that really passed
+const LOADING_GRACE_MS = 4000;
 const SIGHT_BY_DAY = 650; // about half a screen
 const SIGHT_BY_FIRE = 230;
 
@@ -318,6 +338,11 @@ export class WorldManager {
         dead: false,
         respawnAt: 0,
         lastAttackAt: 0,
+        chargeAt: 0,
+        grudgeUntil: 0,
+        goingHome: false,
+        route: null,
+        nextSearchAt: 0,
         targetPlayerId: null,
       });
     }
@@ -362,6 +387,7 @@ export class WorldManager {
       exploration: null,
       lastHungerTick: Date.now(),
       lastSaveAt: Date.now(),
+      safeUntil: Date.now() + LOADING_GRACE_MS,
     };
 
     this.players.set(characterId, player);
@@ -623,11 +649,15 @@ export class WorldManager {
     p.lastActionAt = now;
 
     const inv = getInventory(p.characterId);
-    const { atk, def } = computeDerivedStats(p.level, inv);
+    const { atk } = computeDerivedStats(p.level, inv);
     const crit = Math.random() < 0.18;
     const dmg = Math.max(5, Math.round((atk + Math.floor(Math.random() * 6)) * (crit ? 1.5 : 1)));
     mob.hp -= dmg;
+    if (mob.targetPlayerId === null) mob.lastAttackAt = now - MOBS[mob.defId].attackEveryMs + 500; // surprised
     mob.targetPlayerId = p.characterId;
+    mob.chargeAt = 0;
+    mob.grudgeUntil = now + GRUDGE_MS;
+    mob.goingHome = false;
 
     this.degradeEquipment(p.characterId, 'weapon');
     this.emitAction(p.roomKey, {
@@ -677,23 +707,157 @@ export class WorldManager {
         }
       }
       this.pushPlayerUpdate(p);
-    } else if (now - mob.lastAttackAt >= 1200) {
-      // Mob counterattack
-      mob.lastAttackAt = now;
-      const mobDef = MOBS[mob.defId];
-      const rawDmg = mobDef ? mobDef.atk : 8;
-      const taken = Math.max(2, rawDmg - Math.floor(def * 0.7));
-      this.degradeEquipment(p.characterId, 'armor');
-      this.emitAction(p.roomKey, {
-        actorType: 'mob',
-        actorId: mob.id,
-        targetType: 'player',
-        targetId: p.characterId,
-        targetX: p.x,
-        targetY: p.y,
-        kind: 'attack',
-      });
-      this.hurtPlayer(p, taken);
+    }
+  }
+
+  private mobAttack(mob: InternalMob, p: OnlinePlayer, now: number) {
+    mob.lastAttackAt = now;
+    const { def } = computeDerivedStats(p.level, getInventory(p.characterId));
+    const taken = Math.max(2, MOBS[mob.defId].atk - Math.floor(def * 0.7));
+    this.degradeEquipment(p.characterId, 'armor');
+    this.emitAction(p.roomKey, {
+      actorType: 'mob',
+      actorId: mob.id,
+      targetType: 'player',
+      targetId: p.characterId,
+      targetX: p.x,
+      targetY: p.y,
+      kind: 'attack',
+    });
+    this.hurtPlayer(p, taken);
+  }
+
+  /** Animals and shadows alike keep out of the light of a fire; a torch does not stop them. */
+  private isByFire(p: Point, runtime: IslandRuntime): boolean {
+    for (const s of runtime.structures.values()) {
+      if (Math.hypot(s.x - p.x, s.y - p.y) < (FIRE_LIGHT[s.type] ?? 0)) return true;
+    }
+    return false;
+  }
+
+  /** Lets idle mobs notice players who come too close. */
+  private lookForPrey(runtime: IslandRuntime, dayPhase: DayPhase, now: number) {
+    for (const p of this.players.values()) {
+      if (p.roomKey !== runtime.roomKey || now < p.safeUntil || this.isByFire(p, runtime)) continue;
+      let hunters = 0;
+      const seen: { mob: InternalMob; dist: number }[] = [];
+      for (const mob of runtime.mobs.values()) {
+        if (mob.dead) continue;
+        if (mob.targetPlayerId) {
+          if (mob.targetPlayerId === p.characterId) hunters++;
+          continue;
+        }
+        if (mob.goingHome || (mob.isNightMob && dayPhase !== 'night')) continue;
+        const dist = Math.hypot(mob.x - p.x, mob.y - p.y);
+        if (dist < MOBS[mob.defId].sight) seen.push({ mob, dist });
+      }
+      seen.sort((a, b) => a.dist - b.dist);
+      for (const { mob } of seen) {
+        if (hunters >= MAX_HUNTERS) break;
+        if (!LAND[runtime.islandId].lineIsClear(mob, p)) continue; // across a river, or behind a hill
+        mob.targetPlayerId = p.characterId;
+        mob.chargeAt = now + NOTICE_MS;
+        mob.wanderX = null;
+        mob.wanderY = null;
+        mob.route = null;
+        hunters++;
+      }
+    }
+  }
+
+  private tickMob(m: InternalMob, runtime: IslandRuntime, dayPhase: DayPhase, now: number, seconds: number) {
+    if (m.isNightMob && dayPhase !== 'night') {
+      // Nobody sees it by day; it is back in its place by the next night
+      m.targetPlayerId = null;
+      m.goingHome = false;
+      m.route = null;
+      m.x = m.homeX;
+      m.y = m.homeY;
+      m.hp = m.maxHp;
+      return;
+    }
+    if (m.targetPlayerId) this.chase(m, runtime, now, seconds);
+    else if (m.goingHome) this.goHome(m, runtime, now, seconds);
+    else this.wander(m, runtime, seconds);
+  }
+
+  private chase(m: InternalMob, runtime: IslandRuntime, now: number, seconds: number) {
+    const def = MOBS[m.defId];
+    const p = this.players.get(m.targetPlayerId!);
+    const dist = p && p.roomKey === runtime.roomKey ? Math.hypot(p.x - m.x, p.y - m.y) : Infinity;
+    const grudge = now < m.grudgeUntil;
+    const tooFar = dist > Math.max(def.sight, 200) * 2;
+    const strayed = Math.hypot(m.x - m.homeX, m.y - m.homeY) > MOB_LEASH;
+    if (!p || tooFar || (!grudge && (strayed || this.isByFire(p, runtime)))) {
+      this.giveUp(m);
+      return;
+    }
+    if (now < m.chargeAt) return;
+    if (dist > MOB_REACH) {
+      if (!this.walkMob(m, p, def.chaseSpeed * seconds, runtime, now)) this.giveUp(m);
+    } else if (now - m.lastAttackAt >= def.attackEveryMs) {
+      this.mobAttack(m, p, now);
+    }
+  }
+
+  private giveUp(m: InternalMob) {
+    m.targetPlayerId = null;
+    m.goingHome = true;
+    m.route = null;
+    m.nextSearchAt = 0;
+    m.wanderX = null;
+    m.wanderY = null;
+  }
+
+  private goHome(m: InternalMob, runtime: IslandRuntime, now: number, seconds: number) {
+    const home = { x: m.homeX, y: m.homeY };
+    const arrived = Math.hypot(home.x - m.x, home.y - m.y) < 5;
+    if (!arrived && this.walkMob(m, home, MOB_SPEED * 2 * seconds, runtime, now)) return;
+    m.x = home.x;
+    m.y = home.y;
+    m.hp = m.maxHp;
+    m.goingHome = false;
+    m.route = null;
+  }
+
+  /** Steps towards a point, round rivers and hills. False when there is no way there. */
+  private walkMob(m: InternalMob, goal: Point, stride: number, runtime: IslandRuntime, now: number): boolean {
+    const nav = LAND[runtime.islandId];
+    const to = { x: goal.x, y: goal.y };
+    if (nav.lineIsClear(m, to)) {
+      m.route = { goal: to, corners: [to] };
+    } else if ((!m.route || Math.hypot(m.route.goal.x - to.x, m.route.goal.y - to.y) > 40) && now >= m.nextSearchAt) {
+      m.nextSearchAt = now + 500; // a search covers much of the island
+      const corners = nav.findPath(m, to);
+      if (!corners) return false;
+      m.route = { goal: to, corners };
+    }
+    if (m.route) this.followRoute(m, m.route.corners, stride);
+    return true;
+  }
+
+  private wander(m: InternalMob, runtime: IslandRuntime, seconds: number) {
+    if (m.wanderX === null && this.tickCounter % 65 === 0 && Math.random() < 0.45) {
+      const spot = { x: m.homeX + (Math.random() - 0.5) * 140, y: m.homeY + (Math.random() - 0.5) * 110 };
+      if (LAND[runtime.islandId].lineIsClear(m, spot)) {
+        m.wanderX = spot.x;
+        m.wanderY = spot.y;
+      }
+    }
+    if (m.wanderX !== null && m.wanderY !== null) {
+      const dx = m.wanderX - m.x;
+      const dy = m.wanderY - m.y;
+      const dist = Math.hypot(dx, dy);
+      const mobSpeed = MOB_SPEED * seconds;
+      if (dist <= mobSpeed) {
+        m.x = m.wanderX;
+        m.y = m.wanderY;
+        m.wanderX = null;
+        m.wanderY = null;
+      } else {
+        m.x += (dx / dist) * mobSpeed;
+        m.y += (dy / dist) * mobSpeed;
+      }
     }
   }
 
@@ -712,6 +876,9 @@ export class WorldManager {
       p.attackOrder = null;
       p.autoFarm.enabled = false;
       p.darkSeconds = 0;
+      for (const m of this.islands.get(p.roomKey)?.mobs.values() ?? []) {
+        if (m.targetPlayerId === p.characterId) this.giveUp(m);
+      }
       this.emitFloatingText(p.socketId, p.x, p.y - 55, 'หมดสติ! ถูกส่งกลับค่าย', '#f87171');
     }
     this.pushPlayerUpdate(p);
@@ -720,9 +887,7 @@ export class WorldManager {
   /** Whether a fire, or a torch in anyone's hand, reaches this player. */
   private inLight(p: OnlinePlayer, runtime: IslandRuntime): boolean {
     if (p.torch) return true;
-    for (const s of runtime.structures.values()) {
-      if (Math.hypot(s.x - p.x, s.y - p.y) < (FIRE_LIGHT[s.type] ?? 0)) return true;
-    }
+    if (this.isByFire(p, runtime)) return true;
     for (const o of this.players.values()) {
       if (o.torch && o.roomKey === p.roomKey && Math.hypot(o.x - p.x, o.y - p.y) < TORCH_LIGHT) return true;
     }
@@ -944,31 +1109,16 @@ export class WorldManager {
           m.y = m.homeY;
           m.wanderX = null;
           m.wanderY = null;
-        } else if (!m.dead && !m.targetPlayerId) {
-          if (m.wanderX === null && this.tickCounter % 65 === 0 && Math.random() < 0.45) {
-            const spot = { x: m.homeX + (Math.random() - 0.5) * 140, y: m.homeY + (Math.random() - 0.5) * 110 };
-            if (LAND[runtime.islandId].lineIsClear(m, spot)) {
-              m.wanderX = spot.x;
-              m.wanderY = spot.y;
-            }
-          }
-          if (m.wanderX !== null && m.wanderY !== null) {
-            const dx = m.wanderX - m.x;
-            const dy = m.wanderY - m.y;
-            const dist = Math.hypot(dx, dy);
-            const mobSpeed = MOB_SPEED * seconds;
-            if (dist <= mobSpeed) {
-              m.x = m.wanderX;
-              m.y = m.wanderY;
-              m.wanderX = null;
-              m.wanderY = null;
-            } else {
-              m.x += (dx / dist) * mobSpeed;
-              m.y += (dy / dist) * mobSpeed;
-            }
-          }
+          m.goingHome = false;
+          m.route = null;
+        } else if (!m.dead) {
+          this.tickMob(m, runtime, dayPhase, now, seconds);
         }
       }
+    }
+
+    if (this.tickCounter % 5 === 0) {
+      for (const runtime of this.islands.values()) this.lookForPrey(runtime, dayPhase, now);
     }
 
     // 2. Update players (movement, hunger, camp healing, Server-side Auto-Farm)
@@ -1077,18 +1227,26 @@ export class WorldManager {
       }
       p.route = { goal: target, corners };
     }
+    if (this.followRoute(p, p.route.corners, stride)) stop();
+  }
+
+  /** Moves someone along the corners, dropping those passed. True at the end. */
+  private followRoute(who: Point, corners: Point[], stride: number): boolean {
     let left = stride;
-    const { corners } = p.route;
     while (corners.length > 0) {
-      const dist = Math.hypot(corners[0].x - p.x, corners[0].y - p.y);
+      const [next] = corners;
+      const dist = Math.hypot(next.x - who.x, next.y - who.y);
       if (dist > left) {
-        moveTo({ x: p.x + ((corners[0].x - p.x) / dist) * left, y: p.y + ((corners[0].y - p.y) / dist) * left });
-        return;
+        who.x += ((next.x - who.x) / dist) * left;
+        who.y += ((next.y - who.y) / dist) * left;
+        return false;
       }
-      moveTo(corners.shift()!);
+      who.x = next.x;
+      who.y = next.y;
+      corners.shift();
       left -= dist;
     }
-    stop();
+    return true;
   }
 
   /**
@@ -1188,7 +1346,8 @@ export class WorldManager {
 
     if (this.autoTakeShelter(p, runtime)) return;
 
-    const { mob, res } = this.pickAutoTarget(p, runtime, dayPhase);
+    const attacker = this.nearestAttacker(p, runtime);
+    const { mob, res } = attacker ? { mob: attacker, res: undefined } : this.pickAutoTarget(p, runtime, dayPhase);
     const { radius = 0 } = p.autoFarm;
     const target = mob ?? res;
 
@@ -1207,6 +1366,21 @@ export class WorldManager {
       p.targetX = p.autoAnchor.x;
       p.targetY = p.autoAnchor.y;
     }
+  }
+
+  /** Auto-Farm defends itself, even against mobs it was told to leave alone. */
+  private nearestAttacker(p: OnlinePlayer, runtime: IslandRuntime): InternalMob | undefined {
+    let best: InternalMob | undefined;
+    let bestDist = 130;
+    for (const m of runtime.mobs.values()) {
+      if (m.dead || m.targetPlayerId !== p.characterId) continue;
+      const d = Math.hypot(m.x - p.x, m.y - p.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = m;
+      }
+    }
+    return best;
   }
 
   /** Auto-Farm's target: the one it is already after, or the nearest on foot among the chosen types. */

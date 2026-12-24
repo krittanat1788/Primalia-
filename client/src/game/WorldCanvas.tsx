@@ -11,14 +11,14 @@ import {
   getGroundTexture,
   preloadGameSprites,
 } from './dstSprites';
-import { RiggedCutout } from './cutoutRig';
+import { angleTo, DirectionalSprite } from './directionalSprite';
 import { getDarkness, getLights, isVisible, paintDarkness } from './nightLight';
 import { drawHills, drawIsland, SEA_COLOR } from './islandGround';
 import { GroundTiles } from './groundTiles';
 import { Motion } from './motion';
 
-const TURN_SECONDS = 0.2;
-const FREE_HAND = { u: 0.31, v: 0.76 }; // same spot in all three player drawings
+const HALF_TURN_SECONDS = 0.25;
+const ATTACK_SECONDS = 0.32;
 const MOVING_SPEED = 20; // pixels per second; anything slower stands still
 const DARK_SCALE = 0.25; // the darkness is all soft gradients, so a small canvas is enough
 
@@ -43,11 +43,9 @@ interface WorldCanvasProps {
 }
 
 interface EntityAnimState {
-  facing: number; // 1 = right, -1 = left
-  headTurn: number; // 0 = right, 1 = left; the head leads a turn
-  feetTurn: number; // same range, trails behind headTurn
+  facing: number; // the way it wants to look: 0 = right, PI / 2 = towards the viewer
+  heading: number; // the way it looks now; swings round to facing
   move: number; // 0 = idle .. 1 = walking
-  pitch: number; // 0 = sideways, 1 = walking towards the viewer, -1 = away
   walkPhase: number;
   lungeTimer: number; // 0..1
   lungeDirX: number;
@@ -126,11 +124,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       let st = animStates.get(key);
       if (!st) {
         st = {
-          facing: 1,
-          headTurn: 0,
-          feetTurn: 0,
+          facing: Math.PI / 4,
+          heading: Math.PI / 4,
           move: 0,
-          pitch: 0,
           walkPhase: Math.random() * Math.PI * 2,
           lungeTimer: 0,
           lungeDirX: 0,
@@ -306,62 +302,53 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       const moveTo = (c: PIXI.Container, anim: EntityAnimState, place: { x: number; y: number }, stillStep: number) => {
         const dx = place.x - c.x;
         const dy = place.y - c.y;
-        if (Math.abs(dx) > stillStep) anim.facing = dx >= 0 ? 1 : -1;
+        const isMoving = Math.hypot(dx, dy) > stillStep;
+        if (isMoving) anim.facing = Math.atan2(dy, dx);
         c.position.copyFrom(place);
         c.zIndex = c.y;
-        return { dx, dy, isMoving: Math.hypot(dx, dy) > stillStep };
+        return { travelled: Math.hypot(dx, dy), isMoving };
       };
 
-      const applyCutoutAnimation = (
+      const animateBody = (
         c: PIXI.Container,
         anim: EntityAnimState,
         isMoving: boolean,
-        stepX: number,
-        stepY: number,
+        travelled: number,
         dtSec: number,
         t: number,
-        hopHeight: number,
         strideLength: number
       ) => {
-        const visual = c.getChildByName('visual') as RiggedCutout | null;
-        if (!hideOffScreen(c) || !visual) return;
-        const baseScale: number = (visual as any).baseScale || 1;
+        const visual = c.getChildByName('visual');
+        if (!hideOffScreen(c) || !(visual instanceof DirectionalSprite)) return;
 
-        // Turn: head swings round at a steady rate, feet chase it
-        const targetTurn = anim.facing >= 0 ? 0 : 1;
-        const turnStep = dtSec / TURN_SECONDS;
-        anim.headTurn += Math.max(-turnStep, Math.min(turnStep, targetTurn - anim.headTurn));
-        anim.feetTurn += (anim.headTurn - anim.feetTurn) * (1 - Math.exp(-20 * dtSec));
+        // Swing round through the views in between
+        const turnStep = (Math.PI * dtSec) / HALF_TURN_SECONDS;
+        anim.heading += Math.max(-turnStep, Math.min(turnStep, angleTo(anim.heading, anim.facing)));
 
         // Ease between idle and walking so starts and stops don't pop
         const ease = 1 - Math.exp(-12 * dtSec);
-        const travelled = Math.hypot(stepX, stepY);
         anim.move += ((isMoving ? 1 : 0) - anim.move) * ease;
-        const slope = isMoving && travelled > 0 ? stepY / travelled : 0;
-        anim.pitch += (slope * Math.abs(slope) - anim.pitch) * ease;
         // Steps follow the distance covered, so feet don't slide
         anim.walkPhase += travelled / strideLength;
 
-        const hop = Math.abs(Math.cos(anim.walkPhase)) * anim.move;
         const breath = Math.sin(t * 2.4 + c.x * 0.05) * (1 - anim.move);
-        const facingNow = Math.cos(anim.headTurn * Math.PI);
 
         let offsetX = 0;
-        let offsetY = 4 - hop * hopHeight;
-        let rot = anim.move * (facingNow * 0.05 * (1 - Math.abs(anim.pitch)) + Math.sin(anim.walkPhase) * 0.03);
-        let sx = 1 - breath * 0.018 - hop * 0.02;
-        let sy = 1 + breath * 0.028 + hop * 0.03;
+        let offsetY = 4;
+        let rot = 0;
+        let strike = 0;
+        const sx = 1 - breath * 0.012;
+        const sy = 1 + breath * 0.02;
 
         // Attack / Gather lunge animation
         if (anim.lungeTimer > 0) {
-          anim.lungeTimer = Math.max(0, anim.lungeTimer - dtSec * 4.5);
-          // Quick strike forward then snap back
+          anim.lungeTimer = Math.max(0, anim.lungeTimer - dtSec / ATTACK_SECONDS);
+          // Draw back, strike forward, recover
+          const done = 1 - anim.lungeTimer;
+          strike = done < 0.25 ? -0.7 * Math.sin((done / 0.25) * Math.PI) : Math.sin(((done - 0.25) / 0.75) * Math.PI);
           const curve = Math.sin(anim.lungeTimer * Math.PI);
-          offsetX += anim.lungeDirX * curve * 22;
-          offsetY += anim.lungeDirY * curve * 16 - curve * 6;
-          rot += anim.facing * curve * 0.28;
-          sx *= 1 + curve * 0.12;
-          sy *= 1 - curve * 0.08;
+          offsetX += anim.lungeDirX * curve * 16;
+          offsetY += anim.lungeDirY * curve * 12 - curve * 3;
         }
 
         // Hit / Hurt recoil shake + flash
@@ -378,15 +365,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         visual.x = offsetX;
         visual.y = offsetY;
         visual.rotation = rot;
-        visual.scale.set(baseScale * sx, baseScale * sy);
-        visual.pose({
-          headTurn: anim.headTurn,
-          feetTurn: anim.feetTurn,
-          walkPhase: anim.walkPhase,
-          move: anim.move,
-          pitch: anim.pitch,
-          time: t,
-        });
+        visual.pose({ heading: anim.heading, walkPhase: anim.walkPhase, move: anim.move, strike, time: t + c.x * 0.02 });
+        visual.stretch(sx, sy);
       };
 
       app.ticker.add((ticker) => {
@@ -428,7 +408,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
               anim.lungeTimer = 1;
               anim.lungeDirX = dx / dist;
               anim.lungeDirY = dy / dist;
-              if (Math.abs(dx) > 2) anim.facing = dx >= 0 ? 1 : -1;
+              if (dist > 2) anim.facing = Math.atan2(dy, dx);
 
               const angle = Math.atan2(dy, dx);
               spawnSlash(
@@ -557,15 +537,35 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             nameTxt.y = m.defId === 'wildwood_raptor' || m.defId === 'shadow_stalker' ? -98 : -74;
             const hpBg = new PIXI.Graphics();
             hpBg.name = 'hpBar';
-            c.addChild(nameTxt, hpBg);
+            const huntMark = new PIXI.Text({
+              text: '!',
+              style: { fontSize: 30, fontWeight: 'bold', fill: '#ef4444', stroke: { color: '#120e0b', width: 5 } },
+            });
+            huntMark.name = 'huntMark';
+            huntMark.anchor.set(0.5, 1);
+            huntMark.y = nameTxt.y - 12;
+            huntMark.visible = false;
+            c.addChild(nameTxt, hpBg, huntMark);
             entitiesLayer.addChild(c);
             entityContainers.set(key, c);
             c.position.copyFrom(placeOf(m));
+            if (!anim.initialized) anim.facing = anim.heading = Math.random() * Math.PI * 2;
             anim.initialized = true;
           }
 
-          const { dx, dy, isMoving } = moveTo(c, anim, placeOf(m), stillStep);
-          applyCutoutAnimation(c, anim, isMoving, dx, dy, dtSec, t, 3, 9);
+          const { travelled, isMoving } = moveTo(c, anim, placeOf(m), stillStep);
+          const prey = m.targetPlayerId && !isMoving && snap.players.find((p) => p.id === m.targetPlayerId);
+          if (prey) anim.facing = Math.atan2(prey.y - m.y, prey.x - m.x);
+          animateBody(c, anim, isMoving, travelled, dtSec, t, m.defId === 'wildwood_raptor' ? 11 : m.defId === 'compysaur' ? 9 : 6.5);
+
+          // It has seen the player: pops up large, then keeps beating while the hunt is on
+          const huntMark = c.getChildByName('huntMark') as PIXI.Text;
+          const hunted = m.targetPlayerId === selfCharId;
+          if (hunted) {
+            const rest = 1 + Math.sin(t * 9) * 0.08;
+            huntMark.scale.set(huntMark.visible ? huntMark.scale.x + (rest - huntMark.scale.x) * Math.min(1, dtSec * 8) : 2.2);
+          }
+          huntMark.visible = hunted;
 
           const hpBar = c.getChildByName('hpBar') as PIXI.Graphics;
           if (hpBar) {
@@ -610,8 +610,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             anim.initialized = true;
           }
 
-          const { dx, dy, isMoving } = moveTo(c, anim, placeOf(p), stillStep);
-          applyCutoutAnimation(c, anim, isMoving, dx, dy, dtSec, t, 5, 16);
+          const { travelled, isMoving } = moveTo(c, anim, placeOf(p), stillStep);
+          animateBody(c, anim, isMoving, travelled, dtSec, t, 11);
 
           let torch = c.getChildByName('torch') as PIXI.Container | null;
           if (torch && !p.torch) {
@@ -622,10 +622,11 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             c.addChild(torch);
           }
           const body = c.getChildByName('visual');
-          if (torch && body instanceof RiggedCutout) {
-            const hand = body.locate(FREE_HAND.u, FREE_HAND.v);
-            torch.position.copyFrom(hand);
-            torch.rotation = body.rotation - Math.cos(anim.headTurn * Math.PI) * 0.5; // leans out behind
+          const hand = body instanceof DirectionalSprite && body.hand();
+          if (torch && body && hand) {
+            torch.position.copyFrom(hand.at);
+            torch.rotation = body.rotation + Math.max(-0.45, Math.min(0.45, hand.at.x * 0.03)); // leans away from the body
+            if (hand.inFront !== c.getChildIndex(torch) > c.getChildIndex(body)) c.addChildAt(torch, c.getChildIndex(body));
             const flame = torch.getChildByName('flame') as PIXI.Graphics;
             flame.visible = snap.dayPhase !== 'day';
             flame.rotation = -torch.rotation; // fire always rises

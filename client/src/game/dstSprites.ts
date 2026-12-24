@@ -1,14 +1,7 @@
 import * as PIXI from 'pixi.js';
-import { getCutoutRig, RiggedCutout } from './cutoutRig';
+import { DirectionalSprite, type Gait, type Sheet } from './directionalSprite';
 
 export const SPRITE_MANIFEST: Record<string, string> = {
-  player_default: '/assets/sprites/player_default.png',
-  player_plague: '/assets/sprites/player_plague.png',
-  player_hunter: '/assets/sprites/player_hunter.png',
-  mob_dodo_boar: '/assets/sprites/mob_dodo_boar.png',
-  mob_compysaur: '/assets/sprites/mob_compysaur.png',
-  mob_wildwood_raptor: '/assets/sprites/mob_wildwood_raptor.png',
-  mob_shadow_stalker: '/assets/sprites/mob_shadow_stalker.png',
   res_tree: '/assets/sprites/res_tree.png',
   res_hardwood: '/assets/sprites/res_hardwood.png',
   res_rock: '/assets/sprites/res_rock.png',
@@ -27,20 +20,35 @@ export const SPRITE_MANIFEST: Record<string, string> = {
 const TORCH_HEIGHT = 40; // in world pixels, like the character heights below
 
 const loadedTextures = new Map<string, PIXI.Texture>();
+const loadedSheets = new Map<string, Sheet>();
+
+/** People and mobs, seen from every side; cut by tools/sprites. */
+async function loadSheets() {
+  const all: Record<string, Omit<Sheet, 'source'>> = await (await fetch('/assets/sheets/sheets.json')).json();
+  await Promise.all(
+    Object.entries(all).map(async ([key, sheet]) => {
+      const { source } = await PIXI.Assets.load<PIXI.Texture>(`/assets/sheets/${key}.png`);
+      source.autoGenerateMipmaps = true; // drawn at less than half size on most screens
+      source.updateMipmaps();
+      loadedSheets.set(key, { ...sheet, source });
+    })
+  );
+}
 let loadPromise: Promise<void> | null = null;
 
 export function preloadGameSprites(): Promise<void> {
   if (loadPromise) return loadPromise;
-  loadPromise = Promise.all(
-    Object.entries(SPRITE_MANIFEST).map(async ([key, url]) => {
+  loadPromise = Promise.all([
+    loadSheets().catch((err) => console.error('Character sheets failed to load', err)),
+    ...Object.entries(SPRITE_MANIFEST).map(async ([key, url]) => {
       try {
         const tex = await PIXI.Assets.load<PIXI.Texture>(url);
         if (tex) loadedTextures.set(key, tex);
       } catch {
         // fallback gracefully if missing
       }
-    })
-  ).then(() => {});
+    }),
+  ]).then(() => {});
   return loadPromise;
 }
 
@@ -64,14 +72,8 @@ function buildCutoutSprite(
 
   const tex = loadedTextures.get(texKey);
   if (tex) {
-    const rig = getCutoutRig(texKey);
-    let sprite: PIXI.Sprite | RiggedCutout;
-    if (rig) {
-      sprite = new RiggedCutout(tex, rig, 0.5, 0.94);
-    } else {
-      sprite = new PIXI.Sprite(tex);
-      sprite.anchor.set(0.5, 0.94);
-    }
+    const sprite = new PIXI.Sprite(tex);
+    sprite.anchor.set(0.5, 0.94);
     sprite.name = 'visual';
     const scale = targetHeight / Math.max(1, tex.height);
     sprite.scale.set(scale);
@@ -88,9 +90,23 @@ function buildCutoutSprite(
   return container;
 }
 
+const HUMAN: Gait = { stride: 8, lift: 6, bob: 2, sway: 4 };
+
+function buildDirectionalSprite(key: string, gait: Gait, shadowRx: number, shadowRy: number): PIXI.Container {
+  const sheet = loadedSheets.get(key);
+  if (!sheet) return buildCutoutSprite(key, 80, shadowRx, shadowRy);
+  const container = new PIXI.Container();
+  const shadow = new PIXI.Graphics();
+  shadow.ellipse(0, 2, shadowRx, shadowRy).fill({ color: 0x000000, alpha: 0.42 });
+  const body = new DirectionalSprite(sheet, gait);
+  body.name = 'visual';
+  container.addChild(shadow, body);
+  return container;
+}
+
 export function createPlayerSprite(skin: string, _isSelf: boolean): PIXI.Container {
   const key = skin === 'plague' ? 'player_plague' : skin === 'hunter' ? 'player_hunter' : 'player_default';
-  return buildCutoutSprite(key, 86, 22, 9);
+  return buildDirectionalSprite(key, HUMAN, 22, 9);
 }
 
 /** A torch for the free hand; it stands on the bottom of its handle. */
@@ -147,16 +163,14 @@ export function createResourceSprite(type: string): PIXI.Container {
 
 export function createMobSprite(defId: string): PIXI.Container {
   switch (defId) {
-    case 'dodo_boar':
-      return buildCutoutSprite('mob_dodo_boar', 64, 24, 10);
     case 'compysaur':
-      return buildCutoutSprite('mob_compysaur', 66, 22, 9);
+      return buildDirectionalSprite('mob_compysaur', { stride: 8, lift: 6, bob: 2, sway: 5 }, 22, 9);
     case 'wildwood_raptor':
-      return buildCutoutSprite('mob_wildwood_raptor', 90, 28, 11);
+      return buildDirectionalSprite('mob_wildwood_raptor', { stride: 10, lift: 7, bob: 2.5, sway: 6 }, 32, 12);
     case 'shadow_stalker':
-      return buildCutoutSprite('mob_shadow_stalker', 102, 26, 10);
+      return buildDirectionalSprite('mob_shadow_stalker', { stride: 0, lift: 0, bob: 0, sway: 2.2, smoke: true }, 26, 10);
     default:
-      return buildCutoutSprite('mob_dodo_boar', 64, 24, 10);
+      return buildDirectionalSprite('mob_dodo_boar', { stride: 5, lift: 4, bob: 1.5, sway: 3 }, 28, 11);
   }
 }
 

@@ -218,7 +218,7 @@ export const AutoFarmPanel: React.FC<AutoFarmPanelProps> = ({ character, targets
           onChange={(v) => update({ stopWhenBagFull: v === 'stop' })}
         />
         <div className="text-[11px] text-stone-400 md:col-span-2">
-          ตอนกลางคืน Auto จะจุดคบเพลิงจากกระเป๋าเอง ถ้าไม่มีจะกลับไปรอที่กองไฟจนเช้า และจะหยุดเมื่อหิวจนหมดแล้วไม่มีอะไรกิน
+          ตอนกลางคืน Auto จะจุดคบเพลิงจากกระเป๋าเอง ถ้าไม่มีจะกลับไปรอที่กองไฟจนเช้า และจะหยุดเมื่อหิวจนหมดแล้วไม่มีอะไรกิน ถ้าถูกโจมตีจะสู้กลับเสมอ แม้เป็นมอนสเตอร์ที่ไม่ได้เลือกไว้
         </div>
       </div>
     </div>
