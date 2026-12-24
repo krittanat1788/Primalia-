@@ -180,7 +180,8 @@ export class DirectionalSprite extends PIXI.Container {
   }
 
   pose(p: Pose) {
-    if (Math.abs(angleTo(this.side * TURN, p.heading)) > KEEP_VIEW) this.side = (Math.round(p.heading / TURN) + 16) % 8;
+    // The heading keeps adding up as a figure turns, so it can be many rounds either way
+    if (Math.abs(angleTo(this.side * TURN, p.heading)) > KEEP_VIEW) this.side = ((Math.round(p.heading / TURN) % 8) + 8) % 8;
     const view = SIDES[this.side][0];
     let puppet = this.puppets[view];
     if (!puppet) {
