@@ -1359,6 +1359,11 @@ export class WorldManager {
     if (dash.left <= 0) {
       p.dash = null;
       p.route = null; // it started somewhere else
+      // Nobody turns back for a spot the dash went past
+      if (p.targetX !== null && p.targetY !== null && (p.targetX - p.x) * dash.dx + (p.targetY - p.y) * dash.dy <= 0) {
+        p.targetX = null;
+        p.targetY = null;
+      }
     }
   }
 
