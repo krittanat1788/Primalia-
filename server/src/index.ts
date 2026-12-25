@@ -7,6 +7,9 @@ import { ITEM_LIST } from './configs/items.js';
 import { TRAIT_LIST } from './configs/traits.js';
 import { RECIPES } from './configs/recipes.js';
 import { ISLAND_LIST } from './configs/islands.js';
+import { ABILITY_LIST } from './configs/abilities.js';
+import { STARTER_PATHS, STARTER_SKINS } from './configs/starters.js';
+import { STAT_LIST } from './configs/stats.js';
 import { AUTOFARM_TARGETS, sanitizeAutoFarm } from './configs/autofarm.js';
 import {
   getCharacterState,
@@ -28,6 +31,8 @@ import {
 } from './modules/market/marketService.js';
 import { equipSkin, getShopState, purchasePackage } from './modules/shop/shopService.js';
 import { claimQuestReward, getQuestProgress } from './configs/quests.js';
+import { learnAbilities, resetAbilities } from './modules/character/abilityService.js';
+import { allocateStats, resetStats } from './modules/character/statService.js';
 import { WorldManager } from './modules/world/worldManager.js';
 import type { ChatMessage } from '../../shared/src/types.js';
 
@@ -81,13 +86,20 @@ app.get('/api/configs', (_req, res) => {
     recipes: RECIPES,
     islands: ISLAND_LIST,
     autoFarmTargets: AUTOFARM_TARGETS,
+    stats: STAT_LIST,
+    abilities: ABILITY_LIST,
+    starters: { skins: STARTER_SKINS, paths: STARTER_PATHS },
   });
 });
 
 app.post('/api/auth/register', (req, res) => {
   try {
-    const { username, password, characterName } = req.body || {};
-    const result = registerUser(String(username || ''), String(password || ''), characterName ? String(characterName) : undefined);
+    const { username, password, characterName, skin, path } = req.body || {};
+    const result = registerUser(String(username || ''), String(password || ''), {
+      name: characterName ? String(characterName) : undefined,
+      skin: String(skin || ''),
+      path: String(path || ''),
+    });
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
@@ -129,6 +141,50 @@ app.post('/api/quests/claim', requireAuth, (req: AuthedReq, res) => {
   try {
     const { questId } = req.body || {};
     const result = claimQuestReward(req.auth!.userId, req.auth!.characterId, String(questId || ''));
+    world.syncCharacterFromDb(req.auth!.characterId);
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// === STAT POINTS ===
+app.post('/api/stats/allocate', requireAuth, (req: AuthedReq, res) => {
+  try {
+    const { adds } = req.body || {};
+    const result = allocateStats(req.auth!.characterId, adds && typeof adds === 'object' ? adds : {});
+    world.syncCharacterFromDb(req.auth!.characterId);
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/stats/reset', requireAuth, (req: AuthedReq, res) => {
+  try {
+    const result = resetStats(req.auth!.characterId);
+    world.syncCharacterFromDb(req.auth!.characterId);
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// === ABILITIES ===
+app.post('/api/abilities/learn', requireAuth, (req: AuthedReq, res) => {
+  try {
+    const { adds } = req.body || {};
+    const result = learnAbilities(req.auth!.characterId, adds && typeof adds === 'object' ? adds : {});
+    world.syncCharacterFromDb(req.auth!.characterId);
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/abilities/reset', requireAuth, (req: AuthedReq, res) => {
+  try {
+    const result = resetAbilities(req.auth!.characterId);
     world.syncCharacterFromDb(req.auth!.characterId);
     res.json(result);
   } catch (err: any) {
@@ -323,13 +379,18 @@ io.on('connection', (socket) => {
 
   socket.emit('world:snapshot', snapshot);
   socket.emit('chat:history', recentChat);
+  socket.emit('ability:cooldowns', world.getCooldowns(auth.characterId));
 
-  on('player:move', ({ x, y }: { x: number; y: number }) => {
-    world.setMoveTarget(auth.characterId, Number(x), Number(y));
+  on('player:move', ({ x, y, direct }: { x: number; y: number; direct?: boolean }) => {
+    world.setMoveTarget(auth.characterId, Number(x), Number(y), direct === true);
   });
 
-  on('player:interact', ({ targetType, targetId }: { targetType: 'resource' | 'mob'; targetId: string }) => {
-    world.interactTarget(auth.characterId, targetType, targetId);
+  on('player:interact', ({ targetType, targetId, repeat }: { targetType: 'resource' | 'mob'; targetId: string; repeat?: boolean }) => {
+    world.interactTarget(auth.characterId, targetType, targetId, repeat === true);
+  });
+
+  on('player:ability', ({ id }: { id: string }) => {
+    world.useAbility(auth.characterId, String(id || ''));
   });
 
   on('player:autofarm', (config) => {

@@ -283,6 +283,19 @@ export const ITEMS: Record<string, ItemDef> = {
     icon: '🧰',
     description: 'วางบนเกาะบ้านเพื่อปลดล็อกและเพิ่มประสิทธิภาพการคราฟต์',
   },
+  torch: {
+    id: 'torch',
+    name: 'Hand Torch',
+    nameTh: 'คบเพลิง',
+    category: 'light',
+    rarity: 'common',
+    maxStack: 1,
+    maxDurability: 100, // seconds of night, so about two nights
+    sellPrice: 6,
+    tradeable: true,
+    icon: '🔥',
+    description: 'ถือคู่กับอาวุธได้ ให้แสงรอบตัวตอนกลางคืน ไหม้เฉพาะกลางคืนและอยู่ได้ราว 2 คืน',
+  },
   torch_post_kit: {
     id: 'torch_post_kit',
     name: 'Lantern Post',

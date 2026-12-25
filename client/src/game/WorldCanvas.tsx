@@ -1,35 +1,52 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import * as PIXI from 'pixi.js';
-import type { FloatingTextEvent, WorldActionEvent, WorldSnapshot } from '../../../shared/src/types';
+import type { FloatingTextEvent, ResourceNodeState, WorldActionEvent, WorldSnapshot } from '../../../shared/src/types';
+import { drawAbilityBurst, drawAura } from './abilityFx';
 import {
   createMobSprite,
   createPlayerSprite,
   createResourceSprite,
   createStructureSprite,
+  createTorchSprite,
+  drawFlame,
   getGroundTexture,
   preloadGameSprites,
 } from './dstSprites';
-import { RiggedCutout } from './cutoutRig';
+import { angleTo, DirectionalSprite } from './directionalSprite';
+import { getDarkness, getLights, getVisibility, isVisible, paintDarkness } from './nightLight';
+import { drawHills, drawIsland, SEA_COLOR } from './islandGround';
+import { GroundTiles } from './groundTiles';
+import { Motion } from './motion';
 
-const TURN_SECONDS = 0.2;
+const HALF_TURN_SECONDS = 0.25;
+const ATTACK_SECONDS = 0.32;
+const MOVING_SPEED = 20; // pixels per second; anything slower stands still
+const DARK_SCALE = 0.25; // the darkness is all soft gradients, so a small canvas is enough
+
+const RESOURCE_CURSORS: Record<ResourceNodeState['type'], string> = {
+  tree: 'chop',
+  hardwood: 'chop',
+  rock: 'mine',
+  iron_ore: 'mine',
+  berry_bush: 'harvest',
+  fiber_plant: 'harvest',
+};
 
 interface WorldCanvasProps {
   snapshot: WorldSnapshot | null;
   selfCharId: string;
-  floatingEvents: FloatingTextEvent[];
-  actionEvents: WorldActionEvent[];
+  floatingQueue: React.RefObject<FloatingTextEvent[]>; // emptied as they are shown
+  actionQueue: React.RefObject<WorldActionEvent[]>;
   buildItemUid: string | null;
-  onMove: (x: number, y: number) => void;
+  onMove: (x: number, y: number, direct?: boolean) => void; // direct: steer that way, without finding a way round
   onInteract: (targetType: 'resource' | 'mob', targetId: string) => void;
   onBuildAt: (x: number, y: number) => void;
 }
 
 interface EntityAnimState {
-  facing: number; // 1 = right, -1 = left
-  headTurn: number; // 0 = right, 1 = left; the head leads a turn
-  feetTurn: number; // same range, trails behind headTurn
+  facing: number; // the way it wants to look: 0 = right, PI / 2 = towards the viewer
+  heading: number; // the way it looks now; swings round to facing
   move: number; // 0 = idle .. 1 = walking
-  depth: number; // 0 = sideways .. 1 = straight up/down
   walkPhase: number;
   lungeTimer: number; // 0..1
   lungeDirX: number;
@@ -50,8 +67,8 @@ interface Particle {
 export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   snapshot,
   selfCharId,
-  floatingEvents,
-  actionEvents,
+  floatingQueue,
+  actionQueue,
   buildItemUid,
   onMove,
   onInteract,
@@ -61,24 +78,15 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
   const snapshotRef = useRef<WorldSnapshot | null>(snapshot);
   const buildUidRef = useRef<string | null>(buildItemUid);
   const callbacksRef = useRef({ onMove, onInteract, onBuildAt });
-  const floatingQueueRef = useRef<FloatingTextEvent[]>([]);
-  const actionQueueRef = useRef<WorldActionEvent[]>([]);
+  const motionRef = useRef(new Motion());
 
   snapshotRef.current = snapshot;
   buildUidRef.current = buildItemUid;
   callbacksRef.current = { onMove, onInteract, onBuildAt };
 
-  useEffect(() => {
-    if (floatingEvents.length > 0) {
-      floatingQueueRef.current.push(...floatingEvents);
-    }
-  }, [floatingEvents]);
-
-  useEffect(() => {
-    if (actionEvents.length > 0) {
-      actionQueueRef.current.push(...actionEvents);
-    }
-  }, [actionEvents]);
+  useLayoutEffect(() => {
+    if (snapshot) motionRef.current.add(snapshot, performance.now());
+  }, [snapshot]);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -91,9 +99,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
     const animStates = new Map<string, EntityAnimState>();
     const activeFloaters: { text: PIXI.Text; life: number }[] = [];
     const particles: Particle[] = [];
-    const slashEffects: { g: PIXI.Graphics; life: number }[] = [];
+    const slashEffects: { g: PIXI.Graphics; life: number; speed: number }[] = [];
 
-    const keysDown = new Set<string>();
+    const keysDown = new Set<string>(); // physical keys, so walking also works with a Thai keyboard layout
     let lastWasdSend = 0;
     let camX = 680;
     let camY = 520;
@@ -103,11 +111,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       let st = animStates.get(key);
       if (!st) {
         st = {
-          facing: 1,
-          headTurn: 0,
-          feetTurn: 0,
+          facing: Math.PI / 4,
+          heading: Math.PI / 4,
           move: 0,
-          depth: 0,
           walkPhase: Math.random() * Math.PI * 2,
           lungeTimer: 0,
           lungeDirX: 0,
@@ -123,18 +129,20 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
-      keysDown.add(e.key.toLowerCase());
+      keysDown.add(e.code);
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      keysDown.delete(e.key.toLowerCase());
+      keysDown.delete(e.code);
     };
+    const releaseKeys = () => keysDown.clear(); // a key let go in another window is never reported here
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releaseKeys);
 
     (async () => {
       await app.init({
         resizeTo: el,
-        backgroundColor: 0x161a12,
+        backgroundColor: SEA_COLOR,
         antialias: true,
         resolution: Math.min(window.devicePixelRatio || 1, 2),
       });
@@ -154,15 +162,21 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
       const worldLayer = new PIXI.Container();
       const groundContainer = new PIXI.Container();
+      let ground: GroundTiles | null = null;
+      app.canvas.addEventListener('webglcontextrestored', () => ground?.clear());
       const entitiesLayer = new PIXI.Container();
       entitiesLayer.sortableChildren = true;
       const fxLayer = new PIXI.Container();
 
       worldLayer.addChild(groundContainer, entitiesLayer, fxLayer);
 
-      // Day/Night darkness overlay
+      // Dusk tint, and the night with holes burnt into it by fires
       const nightOverlay = new PIXI.Graphics();
-      app.stage.addChild(worldLayer, nightOverlay);
+      const darkCanvas = document.createElement('canvas');
+      const darkCtx = darkCanvas.getContext('2d')!;
+      const darkTexture = PIXI.Texture.from(darkCanvas);
+      const darkSprite = new PIXI.Sprite(darkTexture);
+      app.stage.addChild(worldLayer, nightOverlay, darkSprite);
 
       let renderedIslandId = '';
 
@@ -194,12 +208,59 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         g.y = y - 24;
         g.rotation = angle;
         fxLayer.addChild(g);
-        slashEffects.push({ g, life: 1 });
+        slashEffects.push({ g, life: 1, speed: 6.5 });
+      };
+
+      const spawnAbility = (act: WorldActionEvent, c: PIXI.Container) => {
+        const g = act.ability ? drawAbilityBurst(act.ability) : null;
+        if (g) {
+          const atTarget = act.ability === 'smash';
+          g.position.set(atTarget ? act.targetX : c.x, atTarget ? act.targetY - 24 : c.y - 6);
+          fxLayer.addChild(g);
+          slashEffects.push({ g, life: 1, speed: 2.6 });
+        }
+        spawnParticles(c.x, c.y - 4, 0x8c7a62, 10, 3);
+      };
+
+      // What a click at this world position would interact with; mobs win over resources,
+      // and those hidden by the dark can be neither pointed at nor clicked
+      const pickTarget = (
+        snap: WorldSnapshot,
+        worldX: number,
+        worldY: number
+      ): { type: 'mob' | 'resource'; id: string; cursor: string } | null => {
+        for (const m of snap.mobs) {
+          if (!m.dead && Math.hypot(m.x - worldX, m.y - worldY) < 44 && isVisible(snap, m.x, m.y)) {
+            return { type: 'mob', id: m.id, cursor: 'attack' };
+          }
+        }
+        for (const r of snap.resources) {
+          if (!r.depleted && Math.hypot(r.x - worldX, r.y - worldY) < 46) {
+            return { type: 'resource', id: r.id, cursor: RESOURCE_CURSORS[r.type] };
+          }
+        }
+        return null;
+      };
+
+      // Runs every frame, since mobs and the camera move under a still mouse
+      let pointer: { x: number; y: number } | null = null;
+      const updateCursor = (snap: WorldSnapshot) => {
+        let cursor = 'default';
+        if (buildUidRef.current) {
+          cursor = 'build';
+        } else if (pointer) {
+          const target = pickTarget(snap, pointer.x - worldLayer.x, pointer.y - worldLayer.y);
+          if (target) cursor = target.cursor;
+        }
+        if (el.dataset.cursor !== cursor) el.dataset.cursor = cursor;
       };
 
       // Click handling on canvas
       app.stage.eventMode = 'static';
       app.stage.hitArea = app.screen;
+      app.stage.on('pointermove', (e) => {
+        pointer = { x: e.global.x, y: e.global.y };
+      });
       app.stage.on('pointerdown', (e) => {
         const snap = snapshotRef.current;
         if (!snap) return;
@@ -211,99 +272,83 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
           return;
         }
 
-        // Check if clicked a mob
-        for (const m of snap.mobs) {
-          if (m.dead) continue;
-          if (Math.hypot(m.x - worldX, m.y - worldY) < 44) {
-            callbacksRef.current.onInteract('mob', m.id);
-            return;
-          }
-        }
-        // Check if clicked a resource
-        for (const r of snap.resources) {
-          if (r.depleted) continue;
-          if (Math.hypot(r.x - worldX, r.y - worldY) < 46) {
-            callbacksRef.current.onInteract('resource', r.id);
-            return;
-          }
+        const target = pickTarget(snap, worldX, worldY);
+        if (target) {
+          callbacksRef.current.onInteract(target.type, target.id);
+          return;
         }
         callbacksRef.current.onMove(worldX, worldY);
       });
 
+      let hills: PIXI.Container[] = [];
       const drawGround = (snap: WorldSnapshot) => {
-        groundContainer.removeChildren();
-        const { width, height, biome } = snap.island;
-        const groundTex = getGroundTexture(biome);
-
-        if (groundTex) {
-          const tiling = new PIXI.TilingSprite({ texture: groundTex, width, height });
-          tiling.tileScale.set(0.65, 0.65);
-          if (biome === 'home') {
-            tiling.tint = 0xf6ebd2;
-          }
-          groundContainer.addChild(tiling);
-        } else {
-          const bg = new PIXI.Graphics();
-          const bgColor = biome === 'wildwood' ? 0x253022 : biome === 'home' ? 0x4b5432 : 0x3f4e2c;
-          bg.rect(0, 0, width, height).fill(bgColor);
-          groundContainer.addChild(bg);
-        }
-
-        const border = new PIXI.Graphics();
-        border.rect(10, 10, width - 20, height - 20).stroke({ color: 0x16110e, width: 12 });
-        groundContainer.addChild(border);
+        for (const old of hills) old.destroy({ children: true });
+        ground?.destroy();
+        const groundTex = getGroundTexture(snap.island.biome);
+        ground = new GroundTiles(app.renderer, drawIsland(snap.island, groundTex));
+        groundContainer.addChild(ground);
+        hills = drawHills(snap.island, groundTex);
+        if (hills.length > 0) entitiesLayer.addChild(...hills);
       };
 
-      const applyCutoutAnimation = (
+      // A wide island holds far more than one screen of things, so skip what nobody can see
+      const hideOffScreen = (c: PIXI.Container): boolean => {
+        const x = c.x + worldLayer.x;
+        const y = c.y + worldLayer.y;
+        c.visible = x > -120 && y > -40 && x < app.screen.width + 120 && y < app.screen.height + 180;
+        return c.visible;
+      };
+
+      const moveTo = (c: PIXI.Container, anim: EntityAnimState, place: { x: number; y: number }, stillStep: number) => {
+        const dx = place.x - c.x;
+        const dy = place.y - c.y;
+        const isMoving = Math.hypot(dx, dy) > stillStep;
+        if (isMoving) anim.facing = Math.atan2(dy, dx);
+        c.position.copyFrom(place);
+        c.zIndex = c.y;
+        return { travelled: Math.hypot(dx, dy), isMoving };
+      };
+
+      const animateBody = (
         c: PIXI.Container,
         anim: EntityAnimState,
         isMoving: boolean,
-        stepX: number,
-        stepY: number,
+        travelled: number,
         dtSec: number,
         t: number,
-        hopHeight: number,
         strideLength: number
       ) => {
-        const visual = c.getChildByName('visual') as RiggedCutout | null;
-        if (!visual) return;
-        const baseScale: number = (visual as any).baseScale || 1;
+        const visual = c.getChildByName('visual');
+        if (!hideOffScreen(c) || !(visual instanceof DirectionalSprite)) return;
 
-        // Turn: head swings round at a steady rate, feet chase it
-        const targetTurn = anim.facing >= 0 ? 0 : 1;
-        const turnStep = dtSec / TURN_SECONDS;
-        anim.headTurn += Math.max(-turnStep, Math.min(turnStep, targetTurn - anim.headTurn));
-        anim.feetTurn += (anim.headTurn - anim.feetTurn) * (1 - Math.exp(-20 * dtSec));
+        // Swing round through the views in between
+        const turnStep = (Math.PI * dtSec) / HALF_TURN_SECONDS;
+        anim.heading += Math.max(-turnStep, Math.min(turnStep, angleTo(anim.heading, anim.facing)));
 
         // Ease between idle and walking so starts and stops don't pop
         const ease = 1 - Math.exp(-12 * dtSec);
-        const travelled = Math.hypot(stepX, stepY);
         anim.move += ((isMoving ? 1 : 0) - anim.move) * ease;
-        const depthTarget = isMoving && travelled > 0 ? Math.abs(stepY) / travelled : 0;
-        anim.depth += (depthTarget * depthTarget - anim.depth) * ease;
         // Steps follow the distance covered, so feet don't slide
         anim.walkPhase += travelled / strideLength;
 
-        const hop = Math.abs(Math.cos(anim.walkPhase)) * anim.move;
         const breath = Math.sin(t * 2.4 + c.x * 0.05) * (1 - anim.move);
-        const facingNow = Math.cos(anim.headTurn * Math.PI);
 
         let offsetX = 0;
-        let offsetY = 4 - hop * hopHeight;
-        let rot = anim.move * (facingNow * 0.05 * (1 - anim.depth) + Math.sin(anim.walkPhase) * 0.03);
-        let sx = 1 - breath * 0.018 - hop * 0.02;
-        let sy = 1 + breath * 0.028 + hop * 0.03;
+        let offsetY = 4;
+        let rot = 0;
+        let strike = 0;
+        const sx = 1 - breath * 0.012;
+        const sy = 1 + breath * 0.02;
 
         // Attack / Gather lunge animation
         if (anim.lungeTimer > 0) {
-          anim.lungeTimer = Math.max(0, anim.lungeTimer - dtSec * 4.5);
-          // Quick strike forward then snap back
+          anim.lungeTimer = Math.max(0, anim.lungeTimer - dtSec / ATTACK_SECONDS);
+          // Draw back, strike forward, recover
+          const done = 1 - anim.lungeTimer;
+          strike = done < 0.25 ? -0.7 * Math.sin((done / 0.25) * Math.PI) : Math.sin(((done - 0.25) / 0.75) * Math.PI);
           const curve = Math.sin(anim.lungeTimer * Math.PI);
-          offsetX += anim.lungeDirX * curve * 22;
-          offsetY += anim.lungeDirY * curve * 16 - curve * 6;
-          rot += anim.facing * curve * 0.28;
-          sx *= 1 + curve * 0.12;
-          sy *= 1 - curve * 0.08;
+          offsetX += anim.lungeDirX * curve * 16;
+          offsetY += anim.lungeDirY * curve * 12 - curve * 3;
         }
 
         // Hit / Hurt recoil shake + flash
@@ -320,15 +365,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         visual.x = offsetX;
         visual.y = offsetY;
         visual.rotation = rot;
-        visual.scale.set(baseScale * sx, baseScale * sy);
-        visual.pose({
-          headTurn: anim.headTurn,
-          feetTurn: anim.feetTurn,
-          walkPhase: anim.walkPhase,
-          move: anim.move,
-          depth: anim.depth,
-          time: t,
-        });
+        visual.pose({ heading: anim.heading, walkPhase: anim.walkPhase, move: anim.move, strike, time: t + c.x * 0.02 });
+        visual.stretch(sx, sy);
       };
 
       app.ticker.add((ticker) => {
@@ -338,7 +376,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         const dtSec = Math.min(0.05, ticker.deltaMS / 1000);
         const now = performance.now();
         const t = now * 0.001;
-        const posLerp = 1 - Math.exp(-15 * dtSec);
+        // The time this frame was due; the code itself may start a little late
+        const placeOf = motionRef.current.at(ticker.lastTime + ticker.elapsedMS);
+        const stillStep = (MOVING_SPEED * ticker.deltaMS) / 1000;
 
         if (renderedIslandId !== snap.island.id) {
           renderedIslandId = snap.island.id;
@@ -353,14 +393,17 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         }
 
         // Process queued combat/gather action animations
-        while (actionQueueRef.current.length > 0) {
-          const act = actionQueueRef.current.shift()!;
+        const actions = actionQueue.current!;
+        while (actions.length > 0) {
+          const act = actions.shift()!;
           // Trigger actor lunge
           for (const [key, c] of entityContainers.entries()) {
             const isActor =
               (act.actorType === 'player' && key.startsWith(`player_${act.actorId}_`)) ||
               (act.actorType === 'mob' && key === `mob_${act.actorId}`);
-            if (isActor) {
+            if (isActor && act.kind === 'ability') {
+              spawnAbility(act, c);
+            } else if (isActor) {
               const anim = getAnim(key);
               const dx = act.targetX - c.x;
               const dy = act.targetY - c.y;
@@ -368,7 +411,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
               anim.lungeTimer = 1;
               anim.lungeDirX = dx / dist;
               anim.lungeDirY = dy / dist;
-              if (Math.abs(dx) > 2) anim.facing = dx >= 0 ? 1 : -1;
+              if (dist > 2) anim.facing = Math.atan2(dy, dx);
 
               const angle = Math.atan2(dy, dx);
               spawnSlash(
@@ -402,14 +445,14 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         if (me && now - lastWasdSend > 95) {
           let dx = 0;
           let dy = 0;
-          if (keysDown.has('w') || keysDown.has('arrowup')) dy -= 1;
-          if (keysDown.has('s') || keysDown.has('arrowdown')) dy += 1;
-          if (keysDown.has('a') || keysDown.has('arrowleft')) dx -= 1;
-          if (keysDown.has('d') || keysDown.has('arrowright')) dx += 1;
+          if (keysDown.has('KeyW') || keysDown.has('ArrowUp')) dy -= 1;
+          if (keysDown.has('KeyS') || keysDown.has('ArrowDown')) dy += 1;
+          if (keysDown.has('KeyA') || keysDown.has('ArrowLeft')) dx -= 1;
+          if (keysDown.has('KeyD') || keysDown.has('ArrowRight')) dx += 1;
           if (dx !== 0 || dy !== 0) {
             lastWasdSend = now;
             const len = Math.hypot(dx, dy);
-            callbacksRef.current.onMove(me.x + (dx / len) * 140, me.y + (dy / len) * 140);
+            callbacksRef.current.onMove(me.x + (dx / len) * 140, me.y + (dy / len) * 140, true);
           }
         }
 
@@ -459,6 +502,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
           c.x = r.x;
           c.y = r.y;
           c.zIndex = r.y;
+          if (!hideOffScreen(c)) continue;
 
           const anim = getAnim(key);
           const visual = c.getChildByName('visual') as PIXI.Sprite | null;
@@ -496,35 +540,47 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             nameTxt.y = m.defId === 'wildwood_raptor' || m.defId === 'shadow_stalker' ? -98 : -74;
             const hpBg = new PIXI.Graphics();
             hpBg.name = 'hpBar';
-            c.addChild(nameTxt, hpBg);
+            const huntMark = new PIXI.Text({
+              text: '!',
+              style: { fontSize: 30, fontWeight: 'bold', fill: '#ef4444', stroke: { color: '#120e0b', width: 5 } },
+            });
+            huntMark.name = 'huntMark';
+            huntMark.anchor.set(0.5, 1);
+            huntMark.y = nameTxt.y - 12;
+            huntMark.visible = false;
+            c.addChild(nameTxt, hpBg, huntMark);
             entitiesLayer.addChild(c);
             entityContainers.set(key, c);
-            c.x = m.x;
-            c.y = m.y;
+            c.position.copyFrom(placeOf(m));
+            if (!anim.initialized) anim.facing = anim.heading = Math.random() * Math.PI * 2;
             anim.initialized = true;
           }
 
-          const dx = m.x - c.x;
-          const dy = m.y - c.y;
-          const moveDist = Math.hypot(dx, dy);
-          const isMoving = moveDist > 1.2;
-          if (Math.abs(dx) > 1.5) {
-            anim.facing = dx >= 0 ? 1 : -1;
+          const { travelled, isMoving } = moveTo(c, anim, placeOf(m), stillStep);
+          c.alpha = getVisibility(snap, c.x, c.y);
+          c.visible = c.alpha > 0.02;
+          const prey = m.targetPlayerId && !isMoving && snap.players.find((p) => p.id === m.targetPlayerId);
+          if (prey) anim.facing = Math.atan2(prey.y - m.y, prey.x - m.x);
+          animateBody(c, anim, isMoving, travelled, dtSec, t, m.defId === 'wildwood_raptor' ? 11 : m.defId === 'compysaur' ? 9 : 6.5);
+
+          // It has seen the player: pops up large, then keeps beating while the hunt is on
+          const huntMark = c.getChildByName('huntMark') as PIXI.Text;
+          const hunted = m.targetPlayerId === selfCharId;
+          if (hunted) {
+            const rest = 1 + Math.sin(t * 9) * 0.08;
+            huntMark.scale.set(huntMark.visible ? huntMark.scale.x + (rest - huntMark.scale.x) * Math.min(1, dtSec * 8) : 2.2);
           }
-
-          c.x += dx * posLerp;
-          c.y += dy * posLerp;
-          c.zIndex = c.y;
-
-          applyCutoutAnimation(c, anim, isMoving, dx * posLerp, dy * posLerp, dtSec, t, 3, 9);
+          huntMark.visible = hunted;
 
           const hpBar = c.getChildByName('hpBar') as PIXI.Graphics;
           if (hpBar) {
             hpBar.clear();
             const pct = Math.max(0, m.hp / m.maxHp);
             const barY = m.defId === 'wildwood_raptor' || m.defId === 'shadow_stalker' ? -95 : -71;
-            hpBar.rect(-20, barY, 40, 5).fill(0x1f1a17);
-            hpBar.rect(-19, barY + 1, 38 * pct, 3).fill(0xef4444);
+            // Uneven ink outline with a painted red fill
+            hpBar.poly([-23, barY, -8, barY - 1.5, 10, barY - 0.5, 23, barY - 1.5, 25, barY + 3, 22, barY + 7.5, 5, barY + 6.5, -12, barY + 7.5, -25, barY + 6]).fill(0x15100c);
+            hpBar.rect(-21, barY + 1, 42 * pct, 4).fill(0xa82a20);
+            hpBar.rect(-21, barY + 1, 42 * pct, 1.3).fill(0xd9604a);
           }
         }
 
@@ -540,6 +596,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             const autoRing = new PIXI.Graphics();
             autoRing.name = 'autoRing';
             c.addChildAt(autoRing, 0);
+            const aura = new PIXI.Graphics();
+            aura.name = 'aura';
+            c.addChild(aura);
 
             const nameTxt = new PIXI.Text({
               text: `Lv.${p.level} ${p.name}`,
@@ -555,24 +614,32 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             c.addChild(nameTxt);
             entitiesLayer.addChild(c);
             entityContainers.set(key, c);
-            c.x = p.x;
-            c.y = p.y;
+            c.position.copyFrom(placeOf(p));
             anim.initialized = true;
           }
 
-          const dx = p.x - c.x;
-          const dy = p.y - c.y;
-          const moveDist = Math.hypot(dx, dy);
-          const isMoving = moveDist > 1.5;
-          if (Math.abs(dx) > 1.5) {
-            anim.facing = dx >= 0 ? 1 : -1;
+          const { travelled, isMoving } = moveTo(c, anim, placeOf(p), stillStep);
+          animateBody(c, anim, isMoving, travelled, dtSec, t, 11);
+
+          let torch = c.getChildByName('torch') as PIXI.Container | null;
+          if (torch && !p.torch) {
+            torch.destroy({ children: true });
+            torch = null;
+          } else if (!torch && p.torch) {
+            torch = createTorchSprite();
+            c.addChild(torch);
           }
-
-          c.x += dx * posLerp;
-          c.y += dy * posLerp;
-          c.zIndex = c.y;
-
-          applyCutoutAnimation(c, anim, isMoving, dx * posLerp, dy * posLerp, dtSec, t, 5, 16);
+          const body = c.getChildByName('visual');
+          const hand = body instanceof DirectionalSprite && body.hand();
+          if (torch && body && hand) {
+            torch.position.copyFrom(hand.at);
+            torch.rotation = body.rotation + Math.max(-0.45, Math.min(0.45, hand.at.x * 0.03)); // leans away from the body
+            if (hand.inFront !== c.getChildIndex(torch) > c.getChildIndex(body)) c.addChildAt(torch, c.getChildIndex(body));
+            const flame = torch.getChildByName('flame') as PIXI.Graphics;
+            flame.visible = snap.dayPhase !== 'day';
+            flame.rotation = -torch.rotation; // fire always rises
+            if (flame.visible) drawFlame(flame, t + p.x * 0.01);
+          }
 
           const ring = c.getChildByName('autoRing') as PIXI.Graphics;
           if (ring) {
@@ -581,6 +648,8 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
               ring.ellipse(0, 4, 28 + Math.sin(t * 6) * 3, 13).stroke({ color: 0xf59e0b, width: 2.5, alpha: 0.85 });
             }
           }
+
+          drawAura(c.getChildByName('aura') as PIXI.Graphics, p.effects, t, anim.heading);
 
           if (p.id === selfCharId) {
             selfContainer = c;
@@ -599,7 +668,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
         // Smooth camera follow self's interpolated visual position (eliminates camera jitter!)
         if (selfContainer) {
-          if (!camInitialized) {
+          // Sent back to camp or the like: be there at once rather than sweep across the island
+          const far = Math.hypot(selfContainer.x - camX, selfContainer.y - camY) > app.screen.width / 2;
+          if (!camInitialized || far) {
             camX = selfContainer.x;
             camY = selfContainer.y;
             camInitialized = true;
@@ -609,8 +680,11 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
             camY += (selfContainer.y - camY) * camLerp;
           }
         }
-        worldLayer.x = Math.round(app.screen.width / 2 - camX);
-        worldLayer.y = Math.round(app.screen.height / 2 - camY);
+        const { resolution } = app.renderer;
+        worldLayer.x = Math.round((app.screen.width / 2 - camX) * resolution) / resolution;
+        worldLayer.y = Math.round((app.screen.height / 2 - camY) * resolution) / resolution;
+        ground?.show(-worldLayer.x, -worldLayer.y, app.screen.width, app.screen.height);
+        updateCursor(snap);
 
         // Update particles
         for (let i = particles.length - 1; i >= 0; i--) {
@@ -630,7 +704,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         // Update slash arcs
         for (let i = slashEffects.length - 1; i >= 0; i--) {
           const sl = slashEffects[i];
-          sl.life -= dtSec * 6.5;
+          sl.life -= dtSec * sl.speed;
           sl.g.alpha = Math.max(0, sl.life);
           sl.g.scale.set(1 + (1 - sl.life) * 0.35);
           if (sl.life <= 0) {
@@ -641,8 +715,9 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         }
 
         // Spawn floating combat/loot text
-        while (floatingQueueRef.current.length > 0) {
-          const ev = floatingQueueRef.current.shift()!;
+        const texts = floatingQueue.current!;
+        while (texts.length > 0) {
+          const ev = texts.shift()!;
           const txt = new PIXI.Text({
             text: ev.text,
             style: { fontSize: 14, fontWeight: 'bold', fill: ev.color, stroke: { color: '#100c09', width: 3.5 } },
@@ -670,21 +745,31 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
         nightOverlay.clear();
         if (snap.dayPhase === 'dusk') {
           nightOverlay.rect(0, 0, app.screen.width, app.screen.height).fill({ color: 0x3b1d2e, alpha: 0.25 });
-        } else if (snap.dayPhase === 'night') {
-          nightOverlay.rect(0, 0, app.screen.width, app.screen.height).fill({ color: 0x090b16, alpha: 0.56 });
-          const lightSources: { x: number; y: number; r: number }[] = [];
-          if (selfContainer) {
-            lightSources.push({ x: selfContainer.x + worldLayer.x, y: selfContainer.y + worldLayer.y - 20, r: 130 });
+        }
+        const darkness = getDarkness(snap);
+        darkSprite.visible = darkness > 0;
+        if (darkness > 0) {
+          const { width, height } = app.screen;
+          const w = Math.ceil(width * DARK_SCALE);
+          const h = Math.ceil(height * DARK_SCALE);
+          if (darkCanvas.width !== w || darkCanvas.height !== h) {
+            darkTexture.source.resize(w, h);
+            darkSprite.setSize(width, height);
           }
-          for (const s of snap.structures) {
-            if (s.type === 'campfire' || s.type === 'torch_post') {
-              lightSources.push({ x: s.x + worldLayer.x, y: s.y + worldLayer.y - 16, r: 170 });
-            }
-          }
-          for (const ls of lightSources) {
-            nightOverlay.circle(ls.x, ls.y, ls.r).fill({ color: 0xffa64d, alpha: 0.14 });
-            nightOverlay.circle(ls.x, ls.y, ls.r * 0.55).fill({ color: 0xffd27d, alpha: 0.16 });
-          }
+          paintDarkness(
+            darkCtx,
+            darkness,
+            getLights(snap).map((l) => {
+              // A carried light moves with the drawn character, not with the 20 Hz position
+              const bearer = snap.players.find((p) => p.id === l.playerId);
+              const c = bearer && entityContainers.get(`player_${bearer.id}_${bearer.skin}`);
+              const x = c ? c.x : l.x;
+              const y = c ? c.y - 30 : l.y;
+              const r = c ? l.r * (1 + Math.sin(t * 9) * 0.012 + Math.sin(t * 14.3) * 0.01) : l.r;
+              return { x: (x + worldLayer.x) * DARK_SCALE, y: (y + worldLayer.y) * DARK_SCALE, r: r * DARK_SCALE };
+            })
+          );
+          darkTexture.source.update();
         }
       });
     })();
@@ -693,6 +778,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
       destroyed = true;
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releaseKeys);
       try {
         app.destroy(true);
       } catch {
@@ -703,7 +789,7 @@ export const WorldCanvas: React.FC<WorldCanvasProps> = ({
 
   return (
     <div className="relative w-full h-full overflow-hidden">
-      <div ref={hostRef} className="w-full h-full cursor-crosshair" />
+      <div ref={hostRef} className="world-canvas w-full h-full" />
       {buildItemUid && (
         <div className="pointer-events-none absolute top-20 left-1/2 -translate-x-1/2 px-4 py-2 rounded-lg bg-amber-900/90 border border-amber-400 text-amber-100 text-sm font-semibold shadow-lg">
           โหมดก่อสร้าง: คลิกบนพื้นที่เกาะบ้านเพื่อวางสิ่งปลูกสร้าง

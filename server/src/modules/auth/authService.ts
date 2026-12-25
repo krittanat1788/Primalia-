@@ -3,7 +3,10 @@ import jwt from 'jsonwebtoken';
 import { v4 as uuid } from 'uuid';
 import { db, runInTransaction } from '../../db/database.js';
 import { ITEMS } from '../../configs/items.js';
-import type { CharacterSkills, AutoFarmConfig, CharacterState, InventoryItem } from '../../../../shared/src/types.js';
+import { abilityResetCost, freeAbilityPoints, NO_ABILITIES } from '../../configs/abilities.js';
+import { STARTER_ITEMS, STARTER_PATHS, STARTER_SKINS } from '../../configs/starters.js';
+import { bareStats, freePoints, NO_STATS, resetCost } from '../../configs/stats.js';
+import type { AbilityLevels, CharacterSkills, AutoFarmConfig, CharacterState, CharacterStats, InventoryItem, StarterItem } from '../../../../shared/src/types.js';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'wildveil-dev-secret-change-in-prod';
 
@@ -29,9 +32,15 @@ export function expForNextLevel(level: number): number {
   return Math.floor(100 * Math.pow(level, 1.35));
 }
 
-export function registerUser(usernameRaw: string, password: string, characterNameRaw?: string) {
+interface NewCharacter {
+  name?: string;
+  skin: string;
+  path: string;
+}
+
+export function registerUser(usernameRaw: string, password: string, choice: NewCharacter) {
   const username = usernameRaw.trim().toLowerCase();
-  const characterName = (characterNameRaw || usernameRaw).trim();
+  const characterName = (choice.name || usernameRaw).trim();
 
   if (username.length < 3 || username.length > 24) {
     throw new Error('ชื่อผู้ใช้ต้องยาว 3–24 ตัวอักษร');
@@ -42,6 +51,11 @@ export function registerUser(usernameRaw: string, password: string, characterNam
   if (characterName.length < 2 || characterName.length > 20) {
     throw new Error('ชื่อตัวละครต้องยาว 2–20 ตัวอักษร');
   }
+
+  const skin = STARTER_SKINS.find((s) => s.id === choice.skin);
+  const path = STARTER_PATHS.find((p) => p.id === choice.path);
+  if (!skin) throw new Error('กรุณาเลือกรูปลักษณ์');
+  if (!path) throw new Error('กรุณาเลือกสายเริ่มต้น');
 
   const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
   if (existing) {
@@ -80,27 +94,36 @@ export function registerUser(usernameRaw: string, password: string, characterNam
       INSERT INTO characters (
         id, user_id, name, level, exp, shells, bag_slots, skin,
         hp, max_hp, energy, max_energy, hunger, max_hunger, fatigue, max_fatigue,
-        island_id, x, y, skills_json, autofarm_json
-      ) VALUES (?, ?, ?, 1, 0, 200, 24, 'default', 120, 120, 100, 100, 100, 100, 100, 100, 'meadow', 680, 520, ?, ?)
-    `).run(characterId, userId, characterName, JSON.stringify(defaultSkills), JSON.stringify(defaultAuto));
+        island_id, x, y, skills_json, autofarm_json, stats_json, abilities_json
+      ) VALUES (?, ?, ?, 1, 0, 200, 24, ?, 120, 120, 100, 100, 100, 100, 100, 100, 'meadow', 680, 520, ?, ?, ?, ?)
+    `).run(
+      characterId,
+      userId,
+      characterName,
+      skin.id,
+      JSON.stringify(defaultSkills),
+      JSON.stringify(defaultAuto),
+      JSON.stringify(path.stats),
+      JSON.stringify(path.abilities)
+    );
 
-    db.prepare('INSERT INTO unlocked_skins (user_id, skin_id) VALUES (?, ?)').run(userId, 'default');
+    db.prepare('INSERT INTO unlocked_skins (user_id, skin_id) VALUES (?, ?)').run(userId, skin.id);
 
     // Starter items (bound)
-    const addStarter = (itemId: string, qty: number, equip?: string) => {
+    const addStarter = ({ itemId, quantity, equip }: StarterItem) => {
       const def = ITEMS[itemId];
       if (!def) return;
       db.prepare(`
         INSERT INTO inventory_items (uid, character_id, item_id, quantity, durability, max_durability, repair_count, max_repair, traits_json, is_bound, equipped_slot)
         VALUES (?, ?, ?, ?, ?, ?, 0, 3, '[]', 1, ?)
-      `).run(uuid(), characterId, itemId, qty, def.maxDurability ?? null, def.maxDurability ?? null, equip ?? null);
+      `).run(uuid(), characterId, itemId, quantity, def.maxDurability ?? null, def.maxDurability ?? null, equip ?? null);
     };
 
-    addStarter('stone_axe', 1, 'tool');
-    addStarter('bone_spear', 1, 'weapon');
-    addStarter('berry', 8);
-    addStarter('healing_salve', 3);
-    addStarter('campfire_kit', 1);
+    for (const item of STARTER_ITEMS) {
+      const extra = path.items.find((i) => i.itemId === item.itemId)?.quantity ?? 0; // one stack, not two
+      addStarter({ ...item, quantity: item.quantity + extra });
+    }
+    path.items.filter((i) => !STARTER_ITEMS.some((s) => s.itemId === i.itemId)).forEach(addStarter);
 
     // Starter campfire on Home Island
     db.prepare(
@@ -161,10 +184,10 @@ export function getInventory(characterId: string): InventoryItem[] {
   }));
 }
 
-export function computeDerivedStats(level: number, inventory: InventoryItem[]) {
-  let atk = 8 + level * 2;
-  let def = 2 + Math.floor(level * 0.8);
-  let gatherPower = 8 + level;
+export function computeDerivedStats(level: number, stats: CharacterStats, inventory: InventoryItem[]) {
+  const bare = bareStats(level, stats);
+  let { atk, def, gatherPower } = bare;
+  let energySavePct = 0;
 
   for (const item of inventory) {
     if (!item.equippedSlot) continue;
@@ -177,6 +200,7 @@ export function computeDerivedStats(level: number, inventory: InventoryItem[]) {
     let itemGather = defItem.baseStats.gatherPower ?? 0;
 
     for (const tr of item.traits) {
+      if (tr.traitId === 'light') energySavePct += 15 * tr.tier;
       if (tr.traitId === 'sharp') itemAtk = Math.round(itemAtk * (1 + 0.08 * tr.tier));
       if (tr.traitId === 'sturdy') itemDef = Math.round(itemDef * (1 + 0.1 * tr.tier));
       if (tr.traitId === 'bountiful') itemGather = Math.round(itemGather * (1 + 0.15 * tr.tier));
@@ -187,7 +211,7 @@ export function computeDerivedStats(level: number, inventory: InventoryItem[]) {
     gatherPower += itemGather;
   }
 
-  return { atk, def, gatherPower };
+  return { ...bare, atk, def, gatherPower, energySavePct: Math.min(60, energySavePct) };
 }
 
 export function getCharacterState(characterId: string): CharacterState {
@@ -203,7 +227,9 @@ export function getCharacterState(characterId: string): CharacterState {
   if (!row) throw new Error('Character not found');
 
   const inventory = getInventory(characterId);
-  const { atk, def } = computeDerivedStats(row.level, inventory);
+  const stats: CharacterStats = { ...NO_STATS, ...JSON.parse(row.stats_json) };
+  const abilities: AbilityLevels = { ...NO_ABILITIES, ...JSON.parse(row.abilities_json) };
+  const derived = computeDerivedStats(row.level, stats, inventory);
   const isVip = Boolean(row.vip_expire_at && row.vip_expire_at > Date.now());
   const maxFatigue = isVip ? 160 : 100;
 
@@ -219,16 +245,20 @@ export function getCharacterState(characterId: string): CharacterState {
     vipExpireAt: row.vip_expire_at ?? null,
     bagSlots: row.bag_slots,
     skin: row.skin,
-    hp: row.hp,
-    maxHp: row.max_hp,
+    hp: Math.min(row.hp, derived.maxHp),
     energy: row.energy,
     maxEnergy: row.max_energy,
     hunger: row.hunger,
     maxHunger: row.max_hunger,
     fatigue: Math.min(row.fatigue, maxFatigue),
     maxFatigue,
-    atk,
-    def,
+    ...derived,
+    stats,
+    statPoints: freePoints(row.level, stats),
+    statResetCost: resetCost(row.level),
+    abilities,
+    abilityPoints: freeAbilityPoints(row.level, abilities),
+    abilityResetCost: abilityResetCost(row.level),
     islandId: row.island_id,
     x: row.x,
     y: row.y,

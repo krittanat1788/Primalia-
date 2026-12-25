@@ -45,6 +45,8 @@ db.exec(`
     y REAL NOT NULL DEFAULT 500,
     skills_json TEXT NOT NULL,
     autofarm_json TEXT NOT NULL,
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    abilities_json TEXT NOT NULL DEFAULT '{}',
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
@@ -117,7 +119,20 @@ db.exec(`
     claimed_at INTEGER NOT NULL,
     PRIMARY KEY (character_id, quest_id)
   );
+
+  CREATE TABLE IF NOT EXISTS explored_maps (
+    character_id TEXT NOT NULL,
+    island_id TEXT NOT NULL,
+    bits TEXT NOT NULL,
+    PRIMARY KEY (character_id, island_id)
+  );
 `);
+
+// Databases made before characters had stats or abilities
+const characterColumns = db.prepare('PRAGMA table_info(characters)').all() as { name: string }[];
+for (const column of ['stats_json', 'abilities_json']) {
+  if (!characterColumns.some((c) => c.name === column)) db.exec(`ALTER TABLE characters ADD COLUMN ${column} TEXT NOT NULL DEFAULT '{}'`);
+}
 
 export function runInTransaction<T>(fn: () => T): T {
   db.exec('BEGIN IMMEDIATE');

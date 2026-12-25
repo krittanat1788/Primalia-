@@ -1,5 +1,5 @@
 export type Rarity = 'common' | 'uncommon' | 'rare' | 'epic';
-export type ItemCategory = 'resource' | 'weapon' | 'tool' | 'armor' | 'food' | 'consumable' | 'structure' | 'cosmetic';
+export type ItemCategory = 'resource' | 'weapon' | 'tool' | 'armor' | 'light' | 'food' | 'consumable' | 'structure' | 'cosmetic';
 export type SkillTree = 'gather' | 'combat' | 'craft';
 export type IslandType = 'home' | 'wild';
 export type DayPhase = 'day' | 'dusk' | 'night';
@@ -54,7 +54,7 @@ export interface InventoryItem {
   maxRepair: number;
   traits: ItemTrait[];
   isBound: boolean;
-  equippedSlot?: 'weapon' | 'tool' | 'armor' | null;
+  equippedSlot?: 'weapon' | 'tool' | 'armor' | 'light' | null;
 }
 
 export interface RecipeIngredient {
@@ -100,6 +100,67 @@ export interface CharacterSkills {
   craft: { level: number; exp: number };
 }
 
+export type StatId = 'power' | 'toughness' | 'agility' | 'craft';
+export type CharacterStats = Record<StatId, number>; // points placed in each
+
+export interface StatDef {
+  id: StatId;
+  nameTh: string;
+  descriptionTh: string;
+  cap: number; // most points it takes
+  effects: { labelTh: string; perPoint: number; unit?: '%' }[];
+}
+
+export type AbilityId = 'smash' | 'whirl' | 'guard' | 'recover' | 'dash' | 'windrun' | 'sweep' | 'keenEye';
+export type AbilityLevels = Record<AbilityId, number>; // 0 = not learned
+
+export interface AbilityLevel {
+  amount: number; // what it means depends on the ability
+  seconds?: number; // how long it lasts
+  cooldownMs: number;
+  effectTh: string;
+}
+
+export interface AbilityDef {
+  id: AbilityId;
+  branch: 'hunt' | 'protect' | 'move' | 'gather';
+  nameTh: string;
+  descriptionTh: string;
+  passive?: boolean; // always on, so it needs no key
+  energy: number;
+  needs?: { id: AbilityId; level: number };
+  levels: AbilityLevel[]; // [0] = level 1
+}
+
+/** Milliseconds until each ability is ready again, and how long the whole wait is. */
+export type AbilityCooldowns = Partial<Record<AbilityId, { left: number; total: number }>>;
+
+export interface StarterSkin {
+  id: string;
+  nameTh: string;
+}
+
+export interface StarterItem {
+  itemId: string;
+  quantity: number;
+  equip?: 'weapon' | 'tool' | 'armor' | 'light';
+}
+
+/** What a new character may begin as. */
+export interface StarterPath {
+  id: string;
+  nameTh: string;
+  descriptionTh: string;
+  stats: Partial<CharacterStats>;
+  abilities: Partial<AbilityLevels>;
+  items: StarterItem[]; // on top of what everybody gets
+}
+
+export interface StarterChoices {
+  skins: StarterSkin[];
+  paths: StarterPath[];
+}
+
 export interface CharacterState {
   id: string;
   userId: string;
@@ -122,6 +183,17 @@ export interface CharacterState {
   maxFatigue: number;
   atk: number;
   def: number;
+  gatherPower: number;
+  moveSpeedPct: number; // on top of the normal speed
+  attackSpeedPct: number;
+  extraYieldPct: number;
+  stats: CharacterStats;
+  statPoints: number; // not placed yet
+  statResetCost: number; // Shells
+  energySavePct: number; // taken off what abilities cost
+  abilities: AbilityLevels;
+  abilityPoints: number; // not spent yet
+  abilityResetCost: number; // Shells
   islandId: string;
   x: number;
   y: number;
@@ -172,7 +244,31 @@ export interface OtherPlayerState {
   hp: number;
   maxHp: number;
   skin: string;
+  torch: boolean; // carrying a torch; it is lit from dusk to dawn
   autoFarming: boolean;
+  effects: AbilityId[]; // abilities working on them right now
+}
+
+/** Water nobody can wade through. */
+export interface RiverDef {
+  width: number;
+  points: number[]; // middle of the water as x0, y0, x1, y1, ...
+}
+
+export interface BridgeDef {
+  x: number;
+  y: number;
+  angle: number; // the way one walks across, in radians
+  length: number;
+  width: number;
+}
+
+/** Too steep to climb, so everyone walks round it. */
+export interface HillDef {
+  x: number;
+  y: number;
+  height: number; // how far the top stands above the foot, in world pixels
+  base: number[]; // outline of the foot as x0, y0, x1, y1, ...
 }
 
 export interface IslandDef {
@@ -183,13 +279,21 @@ export interface IslandDef {
   biome: 'meadow' | 'wildwood' | 'home';
   minLevel: number;
   maxLevel: number;
+  // Bounds of the island and the sea round it, in world pixels; left/top can be negative
+  left: number;
+  top: number;
   width: number;
   height: number;
+  coast: number[]; // shoreline polygon as x0, y0, x1, y1, ...
+  rivers: RiverDef[];
+  bridges: BridgeDef[];
+  hills: HillDef[];
   description: string;
 }
 
 export interface WorldSnapshot {
   island: IslandDef;
+  time: number; // server clock in ms when everyone stood here
   dayTime: number; // 0..1 (0-0.6 day, 0.6-0.75 dusk, 0.75-1.0 night)
   dayPhase: DayPhase;
   dayCount: number;
@@ -197,6 +301,21 @@ export interface WorldSnapshot {
   resources: ResourceNodeState[];
   mobs: MobState[];
   structures: StructureState[];
+}
+
+/** The 20 Hz broadcast: the island never changes, and resources come only when one of them did. */
+export interface WorldUpdate extends Omit<WorldSnapshot, 'island' | 'resources'> {
+  islandId: string;
+  resources?: ResourceNodeState[];
+}
+
+/** What a character has seen of one island: a square grid of cells, one bit each. */
+export interface ExploredMap {
+  islandId: string;
+  origin: number; // world x and y of the grid's corner
+  cell: number; // world pixels per cell
+  size: number; // cells per side
+  bits: string; // base64, row by row, lowest bit first
 }
 
 export interface FloatingTextEvent {
@@ -213,7 +332,8 @@ export interface WorldActionEvent {
   targetId?: string;
   targetX: number;
   targetY: number;
-  kind: 'attack' | 'gather';
+  kind: 'attack' | 'gather' | 'ability';
+  ability?: AbilityId;
 }
 
 export interface MarketListing {

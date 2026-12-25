@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS characters (
   y DOUBLE NOT NULL DEFAULT 500,
   skills_json JSON NOT NULL,
   autofarm_json JSON NOT NULL,
+  stats_json JSON NOT NULL,
+  abilities_json JSON NOT NULL,
   CONSTRAINT fk_char_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -82,4 +84,11 @@ CREATE TABLE IF NOT EXISTS purchases (
   amount_thb INT NOT NULL DEFAULT 0,
   amount_amber INT NOT NULL DEFAULT 0,
   created_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS explored_maps (
+  character_id VARCHAR(36) NOT NULL,
+  island_id VARCHAR(32) NOT NULL,
+  bits TEXT NOT NULL,
+  PRIMARY KEY (character_id, island_id)
 );

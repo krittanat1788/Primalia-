@@ -8,12 +8,27 @@ export interface MobDef {
   shellsMin: number;
   shellsMax: number;
   isNightOnly?: boolean;
+  /** Attacks anyone it sees within this many pixels; 0 = only fights back */
+  sight: number;
+  chaseSpeed: number; // pixels per second; players walk at 220, so running away always works
+  attackEveryMs: number;
   drops: { itemId: string; chance: number; minQty: number; maxQty: number; traitPool?: string[] }[];
 }
+
+/** At most this many mobs pick a fight with one player at a time; those the player hits come on top. */
+export const MAX_HUNTERS = 2;
+export const MOB_MIN_HIT = 0.25; // of its attack gets through any armour
+export const MOB_REACH = 75; // attacks from this close
+export const MOB_LEASH = 700; // gives up this far from home
+export const NOTICE_MS = 600; // stands and stares before it charges, so the player can react
+export const GRUDGE_MS = 5000; // after being hit it follows even to the fire and past the leash
 
 export const MOBS: Record<string, MobDef> = {
   dodo_boar: {
     id: 'dodo_boar',
+    sight: 0,
+    chaseSpeed: 130,
+    attackEveryMs: 1500,
     nameTh: 'หมูป่าดึกดำบรรพ์',
     level: 2,
     maxHp: 55,
@@ -28,6 +43,9 @@ export const MOBS: Record<string, MobDef> = {
   },
   compysaur: {
     id: 'compysaur',
+    sight: 170,
+    chaseSpeed: 150,
+    attackEveryMs: 1400,
     nameTh: 'คอมปี้แร็พเตอร์',
     level: 5,
     maxHp: 85,
@@ -43,6 +61,9 @@ export const MOBS: Record<string, MobDef> = {
   },
   wildwood_raptor: {
     id: 'wildwood_raptor',
+    sight: 240,
+    chaseSpeed: 185,
+    attackEveryMs: 1500,
     nameTh: 'แร็พเตอร์ป่าทึบ',
     level: 12,
     maxHp: 170,
@@ -58,6 +79,9 @@ export const MOBS: Record<string, MobDef> = {
   },
   shadow_stalker: {
     id: 'shadow_stalker',
+    sight: 300,
+    chaseSpeed: 195,
+    attackEveryMs: 1700,
     nameTh: 'อสูรเงารัตติกาล',
     level: 16,
     maxHp: 240,
